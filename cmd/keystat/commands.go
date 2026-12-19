@@ -1,0 +1,679 @@
+package main
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/GBerghoff/keystat/internal/client"
+	"github.com/GBerghoff/keystat/internal/config"
+	"github.com/GBerghoff/keystat/internal/diff"
+	"github.com/GBerghoff/keystat/internal/doctor"
+	"github.com/GBerghoff/keystat/internal/exitcode"
+	"github.com/GBerghoff/keystat/internal/rdb"
+	"github.com/GBerghoff/keystat/internal/render"
+	"github.com/GBerghoff/keystat/internal/scan"
+	"github.com/GBerghoff/keystat/internal/ui"
+)
+
+func newRootCmd(rt *cliRuntime) *cobra.Command {
+	rt = normalizeRuntime(rt)
+	app := &cliApp{rt: rt}
+
+	root := &cobra.Command{
+		Use:           "keystat",
+		Short:         "Read-only-by-default CLI and TUI for Valkey and Redis diagnostics",
+		Long:          "keystat inspects and diagnoses Valkey and Redis standalone, sentinel, and cluster deployments as well as offline RDB snapshots. Mutating and blocking commands are blocked unless --allow-write is set.",
+		Version:       resolveVersion(),
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          noArgs(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if app.hasFormatFlags() {
+				return exitcode.New(exitcode.BadRequest, "output format flags require a subcommand (for example: keystat doctor --json)", nil)
+			}
+			if !app.rt.isTTY(app.rt.stdin) || !app.rt.isTTY(app.rt.stdout) || strings.EqualFold(app.rt.env("TERM"), "dumb") {
+				return exitcode.New(exitcode.BadRequest, "interactive TUI requires a TTY; run a subcommand such as 'keystat doctor --short' or 'keystat --help'", nil)
+			}
+			c, target, cfgPath, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+			return launchTUI(c, app.styles(), cfgPath, target.ProfileName)
+		},
+	}
+	app.root = root
+	root.SetIn(rt.stdin)
+	root.SetOut(rt.stdout)
+	root.SetErr(rt.stderr)
+	root.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return exitcode.New(exitcode.BadRequest, err.Error(), nil)
+	})
+
+	pf := root.PersistentFlags()
+	pf.StringVarP(&app.flags.profile, "profile", "P", "", "Saved connection profile name")
+	pf.StringVar(&app.flags.url, "url", "", "Valkey/Redis URL (valkey://, valkeys://, redis://, rediss://, unix://, or host:port)")
+	pf.StringVar(&app.flags.host, "host", "", "Server hostname")
+	pf.IntVarP(&app.flags.port, "port", "p", 0, "Server port")
+	pf.IntVarP(&app.flags.db, "db", "n", 0, "Logical database number")
+	pf.StringVar(&app.flags.user, "user", "", "ACL username")
+	pf.StringVar(&app.flags.password, "password", "", "Authentication password")
+	pf.BoolVar(&app.flags.passwordStdin, "password-stdin", false, "Read authentication password from stdin")
+	pf.BoolVar(&app.flags.tls, "tls", false, "Enable TLS connection")
+	pf.StringVar(&app.flags.cacert, "cacert", "", "Path to CA certificate PEM file")
+	pf.StringVar(&app.flags.cert, "cert", "", "Path to client TLS certificate PEM file")
+	pf.StringVar(&app.flags.key, "key", "", "Path to client TLS private key PEM file")
+	pf.StringVar(&app.flags.sni, "sni", "", "TLS Server Name Indication (SNI) override")
+	pf.BoolVarP(&app.flags.insecure, "insecure", "k", false, "Skip TLS certificate verification")
+	pf.BoolVar(&app.flags.cluster, "cluster", false, "Force cluster mode discovery")
+	pf.StringVar(&app.flags.sentinelMaster, "sentinel-master", "", "Redis/Valkey Sentinel master name")
+	pf.BoolVar(&app.flags.awsIAM, "aws-iam", false, "Enable AWS ElastiCache IAM authentication")
+	pf.StringVar(&app.flags.awsRegion, "aws-region", "", "AWS region for ElastiCache IAM auth")
+	pf.StringVar(&app.flags.awsCacheName, "aws-cache-name", "", "ElastiCache replication group or serverless cache ID")
+	pf.StringVar(&app.flags.awsUser, "aws-user", "", "ElastiCache IAM RBAC username")
+	pf.StringVar(&app.flags.awsProfile, "aws-profile", "", "AWS shared credentials profile name")
+	pf.DurationVar(&app.flags.timeout, "timeout", 5*time.Second, "Command and connection timeout")
+	pf.StringVar(&app.flags.configPath, "config", "", "Path to keystat config.yaml")
+	pf.BoolVar(&app.flags.allowWrite, "allow-write", false, "Allow mutating and blocking commands (KEYS, MONITOR, DEBUG)")
+	pf.BoolVar(&app.flags.jsonOut, "json", false, "Emit indented JSON output")
+	pf.BoolVarP(&app.flags.compact, "compact", "c", false, "Emit compact single-line JSON output")
+	pf.BoolVarP(&app.flags.short, "short", "s", false, "Emit compact plain-text summary")
+	pf.BoolVar(&app.flags.text, "text", false, "Emit human-readable table/text output even when piped")
+	pf.BoolVar(&app.flags.noColor, "no-color", false, "Disable ANSI color output")
+
+	diffCmd := newDiffCmd(app)
+	root.AddCommand(
+		newDoctorCmd(app),
+		newPrefixesCmd(app),
+		newRDBCmd(app),
+		newInspectCmd(app),
+		newNodesCmd(app),
+		newStreamsCmd(app),
+		newSlowlogCmd(app),
+		newClientsCmd(app),
+		diffCmd,
+		newCmdCmd(app),
+		newProfileCmd(app),
+		newCompletionCmd(app),
+	)
+
+	_ = root.RegisterFlagCompletionFunc("profile", app.completeProfileNames)
+	_ = diffCmd.RegisterFlagCompletionFunc("left", app.completeProfileNames)
+	_ = diffCmd.RegisterFlagCompletionFunc("right", app.completeProfileNames)
+
+	return root
+}
+
+func newDoctorCmd(app *cliApp) *cobra.Command {
+	var (
+		sample     int
+		skipSample bool
+	)
+	cmd := &cobra.Command{
+		Use:   "doctor",
+		Short: "Run health diagnostics across memory, fragmentation, persistence, replication, and config",
+		Args:  noArgs(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			rep, err := doctor.Run(ctx, c, doctor.Options{
+				SampleKeys: sample,
+				SkipSample: skipSample,
+			})
+			if err != nil {
+				return err
+			}
+			if err := app.writeOutput(
+				mode,
+				rep,
+				func(st ui.Styles) string { return render.DoctorShort(rep, st) },
+				func(st ui.Styles) string { return render.DoctorText(rep, st) },
+			); err != nil {
+				return err
+			}
+			if rep.ExitCode != 0 {
+				return silentExitError{code: rep.ExitCode}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().IntVar(&sample, "sample", 400, "Number of keys to sample for TTL/prefix checks")
+	cmd.Flags().BoolVar(&skipSample, "skip-sample", false, "Skip live keyspace prefix sampling")
+	return cmd
+}
+
+func newPrefixesCmd(app *cliApp) *cobra.Command {
+	var (
+		pattern       string
+		sample        int
+		full          bool
+		sortBy        string
+		top           int
+		batch         int
+		preferReplica bool
+	)
+	cmd := &cobra.Command{
+		Use:   "prefixes [pattern]",
+		Short: "Sample keyspace prefixes for counts, types, memory usage, and TTL coverage",
+		Args:  maxArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			if err := validateSortBy(sortBy); err != nil {
+				return err
+			}
+			pat, err := mergePatternArg(args, pattern)
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			rep, err := scan.Run(ctx, c, scan.Options{
+				Pattern:       pat,
+				SampleSize:    sample,
+				Full:          full,
+				SortBy:        strings.ToLower(strings.TrimSpace(sortBy)),
+				TopN:          top,
+				BatchSize:     batch,
+				PreferReplica: preferReplica,
+			})
+			if err != nil {
+				return err
+			}
+			return app.writeOutput(
+				mode,
+				rep,
+				func(st ui.Styles) string { return render.PrefixesShort(rep, st) },
+				func(st ui.Styles) string { return render.PrefixesText(rep, st) },
+			)
+		},
+	}
+	cmd.Flags().StringVar(&pattern, "pattern", "", "Glob pattern to filter keys (for example: sess:*)")
+	cmd.Flags().IntVar(&sample, "sample", 5000, "Target number of keys to sample")
+	cmd.Flags().BoolVar(&full, "full", false, "Scan the full keyspace (capped at 5M keys)")
+	cmd.Flags().StringVar(&sortBy, "sort", "mem", "Sort prefixes by: mem, keys, nottl, idle")
+	cmd.Flags().IntVar(&top, "top", 50, "Maximum number of prefixes to return")
+	cmd.Flags().IntVar(&batch, "batch", 64, "Initial SCAN/pipeline batch size")
+	cmd.Flags().BoolVar(&preferReplica, "prefer-replica", true, "Prefer scanning replicas when available")
+	return cmd
+}
+
+func newRDBCmd(app *cliApp) *cobra.Command {
+	var (
+		pattern string
+		dbIdx   int
+		sortBy  string
+		top     int
+	)
+	cmd := &cobra.Command{
+		Use:   "rdb <file>",
+		Short: "Analyze an offline RDB snapshot without connecting to a live server",
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			if err := validateSortBy(sortBy); err != nil {
+				return err
+			}
+			effectiveDB := dbIdx
+			if !cmd.Flags().Changed("db") && app.root.PersistentFlags().Changed("db") {
+				effectiveDB = app.flags.db
+			}
+			rep, err := rdb.AnalyzeFile(args[0], rdb.Options{
+				Pattern: strings.TrimSpace(pattern),
+				DB:      effectiveDB,
+				SortBy:  strings.ToLower(strings.TrimSpace(sortBy)),
+				TopN:    top,
+			})
+			if err != nil {
+				return err
+			}
+			return app.writeOutput(
+				mode,
+				rep,
+				func(st ui.Styles) string { return render.PrefixesShort(rep, st) },
+				func(st ui.Styles) string { return render.PrefixesText(rep, st) },
+			)
+		},
+	}
+	cmd.Flags().StringVar(&pattern, "pattern", "", "Glob pattern to filter keys or collapsed prefixes")
+	cmd.Flags().IntVarP(&dbIdx, "db", "n", -1, "Logical database index to analyze (-1 for all databases)")
+	cmd.Flags().StringVar(&sortBy, "sort", "mem", "Sort prefixes by: mem, keys, nottl, idle")
+	cmd.Flags().IntVar(&top, "top", 50, "Maximum number of prefixes to return")
+	return cmd
+}
+
+func newInspectCmd(app *cliApp) *cobra.Command {
+	var count int
+	cmd := &cobra.Command{
+		Use:   "inspect <key>",
+		Short: "Inspect key type, encoding, memory usage, TTL, and redacted value preview",
+		Args:  exactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			ins, err := c.InspectKey(ctx, args[0], count)
+			if err != nil {
+				return err
+			}
+			return app.writeOutput(
+				mode,
+				ins,
+				func(st ui.Styles) string { return render.InspectShort(ins, st) },
+				func(st ui.Styles) string { return render.InspectText(ins, st) },
+			)
+		},
+	}
+	cmd.Flags().IntVar(&count, "count", 20, "Maximum elements or fields to preview for collection keys")
+	return cmd
+}
+
+func newNodesCmd(app *cliApp) *cobra.Command {
+	return &cobra.Command{
+		Use:   "nodes",
+		Short: "Show standalone, sentinel, or cluster topology, roles, slots, memory, and RTT",
+		Args:  noArgs(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			topo, err := c.DiscoverTopology(ctx)
+			if err != nil {
+				return err
+			}
+			return app.writeOutput(
+				mode,
+				topo,
+				func(st ui.Styles) string { return render.NodesShort(topo, st) },
+				func(st ui.Styles) string { return render.NodesText(topo, st) },
+			)
+		},
+	}
+}
+
+func newStreamsCmd(app *cliApp) *cobra.Command {
+	var (
+		pattern string
+		limit   int
+	)
+	cmd := &cobra.Command{
+		Use:   "streams [pattern]",
+		Short: "Inspect stream lengths, consumer groups, pending entries, and lag",
+		Args:  maxArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			pat, err := mergePatternArg(args, pattern)
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			streams, err := c.Streams(ctx, pat, limit)
+			if err != nil {
+				return err
+			}
+			if streams == nil {
+				streams = []client.StreamInfo{}
+			}
+			return app.writeOutput(
+				mode,
+				streams,
+				func(st ui.Styles) string { return render.StreamsShort(streams, st) },
+				func(st ui.Styles) string { return render.StreamsText(streams, st) },
+			)
+		},
+	}
+	cmd.Flags().StringVar(&pattern, "pattern", "", "Glob pattern to match stream keys")
+	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of streams to inspect")
+	return cmd
+}
+
+type slowlogOutput struct {
+	Slowlog []client.SlowlogEntry `json:"slowlog"`
+	Latency []client.LatencyEvent `json:"latency_events,omitempty"`
+}
+
+func newSlowlogCmd(app *cliApp) *cobra.Command {
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "slowlog",
+		Short: "Show recent slowlog entries and latency events with redacted command args",
+		Args:  noArgs(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			entries, err := c.Slowlog(ctx, limit)
+			if err != nil {
+				return err
+			}
+			if entries == nil {
+				entries = []client.SlowlogEntry{}
+			}
+			latency, latErr := c.LatencyEvents(ctx)
+			if latErr != nil {
+				if exitcode.CodeOf(latErr) == exitcode.Connection {
+					return latErr
+				}
+				latency = nil
+			}
+			payload := slowlogOutput{
+				Slowlog: entries,
+				Latency: latency,
+			}
+			return app.writeOutput(
+				mode,
+				payload,
+				func(st ui.Styles) string { return render.SlowlogShort(entries, latency, st) },
+				func(st ui.Styles) string { return render.SlowlogText(entries, latency, st) },
+			)
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", 32, "Maximum number of slowlog entries to fetch")
+	return cmd
+}
+
+func newClientsCmd(app *cliApp) *cobra.Command {
+	var limit int
+	cmd := &cobra.Command{
+		Use:   "clients",
+		Short: "List active client connections sorted by output buffer usage",
+		Args:  noArgs(),
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			conns, err := c.Clients(ctx, limit)
+			if err != nil {
+				return err
+			}
+			if conns == nil {
+				conns = []client.ClientConn{}
+			}
+			return app.writeOutput(
+				mode,
+				conns,
+				func(st ui.Styles) string { return render.ClientsShort(conns, st) },
+				func(st ui.Styles) string { return render.ClientsText(conns, st) },
+			)
+		},
+	}
+	cmd.Flags().IntVar(&limit, "limit", 50, "Maximum number of client connections to display")
+	return cmd
+}
+
+func newDiffCmd(app *cliApp) *cobra.Command {
+	var (
+		leftFlag        string
+		rightFlag       string
+		configsOnly     bool
+		aclsOnly        bool
+		includePrefixes bool
+		sample          int
+		exitZero        bool
+	)
+	cmd := &cobra.Command{
+		Use:               "diff [left] [right]",
+		Short:             "Compare topology, configs, ACLs, modules, and optional prefixes across two targets",
+		Args:              maxArgs(2),
+		ValidArgsFunction: app.completeDiffArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			if configsOnly && aclsOnly {
+				return exitcode.New(exitcode.BadRequest, "--configs-only and --acls-only cannot be used together", nil)
+			}
+
+			leftSpec, rightSpec, err := resolveDiffSpecs(args, leftFlag, rightFlag)
+			if err != nil {
+				return err
+			}
+
+			cfg, _, err := app.loadConfig()
+			if err != nil {
+				return err
+			}
+			baseOv, err := app.buildOverrides()
+			if err != nil {
+				return err
+			}
+
+			leftClient, leftLabel, err := app.openDiffClient(cfg, baseOv, leftSpec)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = leftClient.Close() }()
+
+			rightClient, rightLabel, err := app.openDiffClient(cfg, baseOv, rightSpec)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rightClient.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			rep, err := diff.Compare(ctx, leftClient, rightClient, leftLabel, rightLabel, diff.Options{
+				ConfigsOnly:     configsOnly,
+				ACLsOnly:        aclsOnly,
+				IncludePrefixes: includePrefixes,
+				SampleSize:      sample,
+				ExitZero:        exitZero,
+			})
+			if err != nil {
+				return err
+			}
+			if err := app.writeOutput(
+				mode,
+				rep,
+				func(st ui.Styles) string { return render.DiffShort(rep, st) },
+				func(st ui.Styles) string { return render.DiffText(rep, st) },
+			); err != nil {
+				return err
+			}
+			if rep.ExitCode != 0 {
+				return silentExitError{code: rep.ExitCode}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().StringVar(&leftFlag, "left", "", "Left profile name or URL")
+	cmd.Flags().StringVar(&rightFlag, "right", "", "Right profile name or URL")
+	cmd.Flags().BoolVar(&configsOnly, "configs-only", false, "Compare only CONFIG GET parameters")
+	cmd.Flags().BoolVar(&aclsOnly, "acls-only", false, "Compare only ACL rules")
+	cmd.Flags().BoolVar(&includePrefixes, "prefixes", false, "Also sample and compare keyspace prefixes")
+	cmd.Flags().IntVar(&sample, "sample", 1000, "Sample size per side when --prefixes is enabled")
+	cmd.Flags().BoolVar(&exitZero, "exit-zero", false, "Exit with code 0 even when differences are found")
+	return cmd
+}
+
+func resolveDiffSpecs(args []string, leftFlag, rightFlag string) (string, string, error) {
+	leftSpec := strings.TrimSpace(leftFlag)
+	rightSpec := strings.TrimSpace(rightFlag)
+
+	if len(args) >= 1 {
+		posLeft := strings.TrimSpace(args[0])
+		if leftSpec != "" && posLeft != "" && leftSpec != posLeft {
+			return "", "", exitcode.New(exitcode.BadRequest, "conflicting left argument and --left flag", nil)
+		}
+		if posLeft != "" {
+			leftSpec = posLeft
+		}
+	}
+	if len(args) >= 2 {
+		posRight := strings.TrimSpace(args[1])
+		if rightSpec != "" && posRight != "" && rightSpec != posRight {
+			return "", "", exitcode.New(exitcode.BadRequest, "conflicting right argument and --right flag", nil)
+		}
+		if posRight != "" {
+			rightSpec = posRight
+		}
+	}
+	if leftSpec == "" || rightSpec == "" {
+		return "", "", exitcode.New(exitcode.BadRequest, "diff requires both left and right targets (positional <left> <right> or --left and --right)", nil)
+	}
+	return leftSpec, rightSpec, nil
+}
+
+func (a *cliApp) openDiffClient(cfg *config.File, baseOv config.Overrides, spec string) (*client.Client, string, error) {
+	ov := baseOv
+	ov.ProfileName = ""
+	ov.URL = ""
+	ov.Host = ""
+	ov.Port = 0
+
+	var (
+		label  string
+		lookup = a.rt.lookupEnv
+	)
+	if !strings.Contains(spec, "://") && cfg != nil {
+		if _, ok := cfg.Profiles[spec]; ok {
+			ov.ProfileName = spec
+			label = spec
+		}
+	}
+	if ov.ProfileName == "" {
+		ov.URL = spec
+		lookup = func(key string) (string, bool) {
+			if key == "KEYSTAT_PROFILE" {
+				return "", false
+			}
+			return a.rt.lookupEnv(key)
+		}
+	}
+
+	target, err := config.ResolveWithLookup(cfg, ov, lookup)
+	if err != nil {
+		return nil, "", err
+	}
+	c, err := client.New(target)
+	if err != nil {
+		return nil, "", err
+	}
+	if label == "" {
+		label = target.DisplayURL
+	}
+	return c, label, nil
+}
+
+func newCmdCmd(app *cliApp) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "cmd <COMMAND> [args...]",
+		Short: "Run a read-safe Valkey/Redis command (blocks writes, KEYS, MONITOR, DEBUG)",
+		Args:  minArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			mode, err := app.outputMode()
+			if err != nil {
+				return err
+			}
+			c, _, _, err := app.newClient()
+			if err != nil {
+				return err
+			}
+			defer func() { _ = c.Close() }()
+
+			ctx := cmd.Context()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			val, err := c.Do(ctx, args...)
+			if err != nil {
+				return err
+			}
+			return app.writeOutput(
+				mode,
+				val.ToJSONValue(),
+				func(st ui.Styles) string { return render.RESPText(val, st) },
+				func(st ui.Styles) string { return render.RESPText(val, st) },
+			)
+		},
+	}
+	cmd.Flags().SetInterspersed(false)
+	return cmd
+}
