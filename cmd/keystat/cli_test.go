@@ -46,8 +46,7 @@ func startMockServer(t *testing.T, handler func(args []string, authed *bool) str
 	return s
 }
 
-func (s *mockServer) addr() string { return s.ln.Addr().String() }
-func (s *mockServer) url() string  { return "redis://" + s.ln.Addr().String() }
+func (s *mockServer) url() string { return "redis://" + s.ln.Addr().String() }
 
 func (s *mockServer) serve() {
 	defer s.wg.Done()
@@ -128,141 +127,162 @@ func startStandardMock(t *testing.T, b mockBehavior) *mockServer {
 		b.version = "8.0.2"
 	}
 
-	return startMockServer(t, func(args []string, authed *bool) string {
-		cmd := strings.ToUpper(args[0])
-		if b.requirePass != "" && !*authed {
-			if cmd == "AUTH" {
-				gotPass := ""
-				if len(args) == 2 {
-					gotPass = args[1]
-				} else if len(args) >= 3 {
-					gotPass = args[2]
-				}
-				if gotPass == b.requirePass {
-					*authed = true
-					return "+OK\r\n"
-				}
-				return "-WRONGPASS invalid username-password pair\r\n"
-			}
-			return "-NOAUTH Authentication required.\r\n"
-		}
+	return startMockServer(t, b.handleCommand)
+}
 
-		switch cmd {
-		case "AUTH":
-			*authed = true
-			return "+OK\r\n"
-		case "PING":
-			return "+PONG\r\n"
-		case "SET":
-			if b.allowWriteHit != nil {
-				*b.allowWriteHit = true
-			}
-			return "+OK\r\n"
-		case "ZRANGE":
-			return strArr("alice", "bob")
-		case "INFO":
-			return bulk(strings.Join([]string{
-				"valkey_version:" + b.version,
-				"redis_mode:standalone",
-				"role:master",
-				"connected_clients:12",
-				"blocked_clients:0",
-				"maxclients:10000",
-				"rejected_connections:0",
-				fmt.Sprintf("used_memory:%d", b.usedMem),
-				fmt.Sprintf("maxmemory:%d", b.maxMem),
-				"total_system_memory:1073741824",
-				"maxmemory_policy:" + b.policy,
-				"mem_fragmentation_ratio:1.10",
-				"rdb_last_bgsave_status:ok",
-				"aof_enabled:1",
-				"aof_last_write_status:ok",
-				"instantaneous_ops_per_sec:1500",
-				"evicted_keys:0",
-				"keyspace_hits:950",
-				"keyspace_misses:50",
-				"db0:keys=2,expires=2,avg_ttl=60000",
-			}, "\r\n"))
-		case "CONFIG":
-			return arr(
-				bulk("maxmemory-policy"), bulk(b.policy),
-				bulk("save"), bulk("900 1"),
-			)
-		case "ACL":
-			return strArr("user default on #deadbeef ~* +@all")
-		case "MODULE":
-			return arr()
-		case "SLOWLOG":
-			return arr(
-				arr(
-					":101\r\n",
-					":1700000000\r\n",
-					":25000\r\n",
-					strArr("GET", "sess:12345"),
-					bulk("127.0.0.1:44444"),
-					bulk("api-worker"),
-				),
-			)
-		case "LATENCY":
-			if b.latencyErr != "" {
-				return "-" + b.latencyErr + "\r\n"
-			}
-			return arr(
-				arr(bulk("command"), ":1700000000\r\n", ":12\r\n", ":45\r\n"),
-			)
-		case "CLIENT":
-			return bulk("id=42 addr=127.0.0.1:50001 name=web user=default db=0 age=120 idle=3 flags=N cmd=get qbuf=0 omem=2048\n")
-		case "SCAN":
-			// Check if TYPE stream was requested.
-			for i := 1; i+1 < len(args); i++ {
-				if strings.EqualFold(args[i], "TYPE") && strings.EqualFold(args[i+1], "stream") {
-					return arr(bulk("0"), strArr("events:orders"))
-				}
-			}
-			return arr(bulk("0"), strArr("cache:1", "cache:2"))
-		case "XLEN":
-			return ":25\r\n"
-		case "XINFO":
-			if len(args) >= 2 && strings.EqualFold(args[1], "STREAM") {
-				return arr(
-					bulk("length"), ":25\r\n",
-					bulk("groups"), ":1\r\n",
-					bulk("last-generated-id"), bulk("1700000000000-0"),
-				)
-			}
-			return arr(
-				arr(
-					bulk("name"), bulk("workers"),
-					bulk("consumers"), ":2\r\n",
-					bulk("pending"), ":3\r\n",
-					bulk("lag"), ":5\r\n",
-					bulk("last-delivered-id"), bulk("1700000000000-0"),
-				),
-			)
-		case "XPENDING":
-			return arr(":3\r\n", bulk("1700000000000-0"), bulk("1700000000000-2"), arr())
-		case "TYPE":
-			if len(args) >= 2 && args[1] == "missing:key" {
-				return "+none\r\n"
-			}
-			return "+string\r\n"
-		case "PTTL":
-			return ":60000\r\n"
-		case "MEMORY":
-			return ":256\r\n"
-		case "OBJECT":
-			if len(args) >= 2 && strings.EqualFold(args[1], "ENCODING") {
-				return bulk("embstr")
-			}
-			return ":15\r\n"
-		case "STRLEN":
-			return ":18\r\n"
-		case "GETRANGE":
-			return bulk(`{"user":"alice"}`)
-		default:
-			return "-ERR unknown command " + cmd + "\r\n"
+func (b mockBehavior) checkAuth(cmd string, args []string, authed *bool) (string, bool) {
+	if b.requirePass == "" || *authed {
+		return "", true
+	}
+	if cmd != "AUTH" {
+		return "-NOAUTH Authentication required.\r\n", false
+	}
+	gotPass := ""
+	if len(args) == 2 {
+		gotPass = args[1]
+	} else if len(args) >= 3 {
+		gotPass = args[2]
+	}
+	if gotPass == b.requirePass {
+		*authed = true
+		return "+OK\r\n", false
+	}
+	return "-WRONGPASS invalid username-password pair\r\n", false
+}
+
+func (b mockBehavior) handleXInfo(args []string) string {
+	if len(args) >= 2 && strings.EqualFold(args[1], "STREAM") {
+		return arr(
+			bulk("length"), ":25\r\n",
+			bulk("groups"), ":1\r\n",
+			bulk("last-generated-id"), bulk("1700000000000-0"),
+		)
+	}
+	if len(args) >= 2 && strings.EqualFold(args[1], "CONSUMERS") {
+		return arr(
+			arr(
+				bulk("name"), bulk("worker-1"),
+				bulk("pending"), ":3\r\n",
+				bulk("idle"), ":120000\r\n",
+			),
+		)
+	}
+	return arr(
+		arr(
+			bulk("name"), bulk("workers"),
+			bulk("consumers"), ":2\r\n",
+			bulk("pending"), ":3\r\n",
+			bulk("lag"), ":5\r\n",
+			bulk("last-delivered-id"), bulk("1700000000000-0"),
+		),
+	)
+}
+
+func (b mockBehavior) handleCommand(args []string, authed *bool) string {
+	cmd := strings.ToUpper(args[0])
+	if reply, ok := b.checkAuth(cmd, args, authed); !ok {
+		return reply
+	}
+
+	switch cmd {
+	case "AUTH":
+		*authed = true
+		return "+OK\r\n"
+	case "PING":
+		return "+PONG\r\n"
+	case "SET":
+		if b.allowWriteHit != nil {
+			*b.allowWriteHit = true
 		}
-	})
+		return "+OK\r\n"
+	case "ZRANGE":
+		return strArr("alice", "bob")
+	case "INFO":
+		return bulk(strings.Join([]string{
+			"valkey_version:" + b.version,
+			"redis_mode:standalone",
+			"role:master",
+			"connected_clients:12",
+			"blocked_clients:0",
+			"maxclients:10000",
+			"rejected_connections:0",
+			fmt.Sprintf("used_memory:%d", b.usedMem),
+			fmt.Sprintf("maxmemory:%d", b.maxMem),
+			"total_system_memory:1073741824",
+			"maxmemory_policy:" + b.policy,
+			"mem_fragmentation_ratio:1.10",
+			"rdb_last_bgsave_status:ok",
+			"aof_enabled:1",
+			"aof_last_write_status:ok",
+			"instantaneous_ops_per_sec:1500",
+			"evicted_keys:0",
+			"keyspace_hits:950",
+			"keyspace_misses:50",
+			"db0:keys=2,expires=2,avg_ttl=60000",
+		}, "\r\n"))
+	case "CONFIG":
+		return arr(
+			bulk("maxmemory-policy"), bulk(b.policy),
+			bulk("save"), bulk("900 1"),
+		)
+	case "ACL":
+		return strArr("user default on #deadbeef ~* +@all")
+	case "MODULE":
+		return arr()
+	case "SLOWLOG":
+		return arr(
+			arr(
+				":101\r\n",
+				":1700000000\r\n",
+				":25000\r\n",
+				strArr("GET", "sess:12345"),
+				bulk("127.0.0.1:44444"),
+				bulk("api-worker"),
+			),
+		)
+	case "LATENCY":
+		if b.latencyErr != "" {
+			return "-" + b.latencyErr + "\r\n"
+		}
+		return arr(
+			arr(bulk("command"), ":1700000000\r\n", ":12\r\n", ":45\r\n"),
+		)
+	case "CLIENT":
+		return bulk("id=42 addr=127.0.0.1:50001 name=web user=default db=0 age=120 idle=3 flags=N cmd=get qbuf=0 omem=2048\n")
+	case "SCAN":
+		for i := 1; i+1 < len(args); i++ {
+			if strings.EqualFold(args[i], "TYPE") && strings.EqualFold(args[i+1], "stream") {
+				return arr(bulk("0"), strArr("events:orders"))
+			}
+		}
+		return arr(bulk("0"), strArr("cache:1", "cache:2"))
+	case "XLEN":
+		return ":25\r\n"
+	case "XINFO":
+		return b.handleXInfo(args)
+	case "XPENDING":
+		return arr(":3\r\n", bulk("1700000000000-0"), bulk("1700000000000-2"), arr(arr(bulk("worker-1"), bulk("3"))))
+	case "TYPE":
+		if len(args) >= 2 && args[1] == "missing:key" {
+			return "+none\r\n"
+		}
+		return "+string\r\n"
+	case "PTTL":
+		return ":60000\r\n"
+	case "MEMORY":
+		return ":256\r\n"
+	case "OBJECT":
+		if len(args) >= 2 && strings.EqualFold(args[1], "ENCODING") {
+			return bulk("embstr")
+		}
+		return ":15\r\n"
+	case "STRLEN":
+		return ":18\r\n"
+	case "GETRANGE":
+		return bulk(`{"user":"alice"}`)
+	default:
+		return "-ERR unknown command " + cmd + "\r\n"
+	}
 }
 
 type testEnv struct {
@@ -315,7 +335,12 @@ func writeSyntheticRDB(t *testing.T) string {
 	t.Helper()
 	var buf bytes.Buffer
 	writeStr := func(s string) {
-		buf.WriteByte(byte(len(s)))
+		n := len(s)
+		if n >= 0 && n <= 0x3F {
+			buf.WriteByte(byte(n))
+		} else {
+			t.Fatalf("string too long for 6-bit RDB length: %d", n)
+		}
 		buf.WriteString(s)
 	}
 	buf.WriteString("REDIS0011")
@@ -392,6 +417,12 @@ func TestDoctorHealthyAndCritical(t *testing.T) {
 	}
 	if !strings.Contains(out, "[CRITICAL]") {
 		t.Fatalf("expected CRITICAL finding in output:\n%s", out)
+	}
+
+	// --exit-zero returns exit code 0 even when critical findings are present.
+	code, out, errOut = env.run("--url", critSrv.url(), "doctor", "--exit-zero", "--text")
+	if code != exitcode.OK || errOut != "" || !strings.Contains(out, "[CRITICAL]") {
+		t.Fatalf("expected exit 0 with CRITICAL output for doctor --exit-zero, got code=%d stderr=%q out=%q", code, errOut, out)
 	}
 }
 
@@ -1054,6 +1085,10 @@ func TestRuntimeHelpersAndErrorPaths(t *testing.T) {
 	if code != exitcode.BadRequest {
 		t.Fatalf("expected BadRequest for missing RDB file, got %d", code)
 	}
+}
+
+func TestSubcommandErrorAndCmdFlagPaths(t *testing.T) {
+	env := newTestEnv(t)
 
 	// Unreachable server -> Connection exit code (3) across network subcommands.
 	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1074,7 +1109,7 @@ func TestRuntimeHelpersAndErrorPaths(t *testing.T) {
 		{"--timeout", "300ms", "--url", deadURL, "cmd", "PING"},
 		{"--timeout", "300ms", "diff", deadURL, deadURL},
 	} {
-		code, _, _ = env.run(args...)
+		code, _, _ := env.run(args...)
 		if code != exitcode.Connection {
 			t.Fatalf("expected Connection (%d) for %v, got %d", exitcode.Connection, args, code)
 		}
@@ -1103,7 +1138,7 @@ func TestRuntimeHelpersAndErrorPaths(t *testing.T) {
 			t.Fatalf("expected empty JSON array for %s, got code=%d stderr=%q out=%q", sub, code, errOut, out)
 		}
 	}
-	code, out, errOut = env.run("--url", emptySrv.url(), "slowlog")
+	code, out, errOut := env.run("--url", emptySrv.url(), "slowlog")
 	if code != exitcode.OK || errOut != "" || !strings.Contains(out, `"slowlog": []`) {
 		t.Fatalf("expected empty slowlog JSON array, got code=%d stderr=%q out=%q", code, errOut, out)
 	}
@@ -1162,5 +1197,127 @@ func TestRuntimeHelpersAndErrorPaths(t *testing.T) {
 	code, _, errOut = env.run("--url", trailingSrv.url(), "--allow-write", "cmd", "--", "SET", "k", "--text")
 	if code != exitcode.OK || errOut != "" || strings.Join(lastCmd, " ") != "SET k --text" {
 		t.Fatalf("literal -- passthrough on cmd SET failed: code=%d stderr=%q lastCmd=%v", code, errOut, lastCmd)
+	}
+	code, _, errOut = env.run("--url", trailingSrv.url(), "--allow-write", "cmd", "--", "SET", "k", "--allow-write")
+	if code != exitcode.OK || errOut != "" || strings.Join(lastCmd, " ") != "SET k --allow-write" {
+		t.Fatalf("literal -- passthrough on cmd SET k --allow-write failed: code=%d stderr=%q lastCmd=%v", code, errOut, lastCmd)
+	}
+	code, _, errOut = env.run("--url", trailingSrv.url(), "--allow-write", "cmd", "--", "--allow-write")
+	if code != exitcode.OK || errOut != "" || strings.Join(lastCmd, " ") != "--allow-write" {
+		t.Fatalf("literal -- passthrough on cmd -- --allow-write failed: code=%d stderr=%q lastCmd=%v", code, errOut, lastCmd)
+	}
+	// Verify normalizeCmdSubcommandArgs preserves "--" sentinel before rest args.
+	root := newRootCmd(&cliRuntime{})
+	gotNorm := normalizeCmdSubcommandArgs(root, []string{"cmd", "SET", "-u", "redis://x:6379", "--", "--allow-write"})
+	wantNorm := "cmd -u redis://x:6379 -- SET --allow-write"
+	if strings.Join(gotNorm, " ") != wantNorm {
+		t.Fatalf("normalizeCmdSubcommandArgs = %v, want %q", gotNorm, wantNorm)
+	}
+}
+
+func TestURLShorthandFlag(t *testing.T) {
+	env := newTestEnv(t)
+	srv := startStandardMock(t, mockBehavior{})
+
+	// -u before subcommand.
+	code, out, errOut := env.run("-u", srv.url(), "cmd", "PING", "--text")
+	if code != exitcode.OK || errOut != "" || strings.TrimSpace(out) != "PONG" {
+		t.Fatalf("-u before cmd PING failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+
+	// -u after cmd subcommand (hoisted by normalizeCmdSubcommandArgs).
+	code, out, errOut = env.run("cmd", "PING", "-u", srv.url(), "--text")
+	if code != exitcode.OK || errOut != "" || strings.TrimSpace(out) != "PONG" {
+		t.Fatalf("cmd PING -u failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+
+	// -u on profile add.
+	code, out, errOut = env.run("profile", "add", "shorturl", "-u", "valkey://127.0.0.1:6380", "--text")
+	if code != exitcode.OK || errOut != "" || !strings.Contains(out, "Saved profile shorturl") {
+		t.Fatalf("profile add -u failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+	code, out, errOut = env.run("profile", "show", "shorturl")
+	if code != exitcode.OK || errOut != "" || !strings.Contains(out, "valkey://127.0.0.1:6380") {
+		t.Fatalf("profile show shorturl failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+}
+
+func TestCmdRedactsReply(t *testing.T) {
+	env := newTestEnv(t)
+	const secretJWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyIsInJvbGUiOiJhZG1pbiJ9.signature12345"
+	srv := startMockServer(t, func(args []string, _ *bool) string {
+		if strings.ToUpper(args[0]) == "GET" {
+			return bulk(secretJWT)
+		}
+		return "+OK\r\n"
+	})
+
+	// JSON output scrubs JWT.
+	code, out, errOut := env.run("-u", srv.url(), "cmd", "GET", "auth:jwt", "--json")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("cmd GET JWT --json failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+	if strings.Contains(out, secretJWT) || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("expected JWT redacted in cmd --json output, got %q", out)
+	}
+
+	// Text output scrubs JWT.
+	code, out, errOut = env.run("-u", srv.url(), "cmd", "GET", "auth:jwt", "--text")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("cmd GET JWT --text failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+	if strings.Contains(out, secretJWT) || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("expected JWT redacted in cmd --text output, got %q", out)
+	}
+}
+
+func TestDiffIsolatesAmbientEnvOnAdHocURLs(t *testing.T) {
+	env := newTestEnv(t)
+	authSrv := startStandardMock(t, mockBehavior{requirePass: "stdin-secret"})
+
+	// Ambient REDIS_PASSWORD must not leak to ad-hoc URLs in diff.
+	env.envMap["REDIS_PASSWORD"] = "stdin-secret"
+	env.envMap["KEYSTAT_PASSWORD"] = "stdin-secret"
+	env.envMap["REDISCLI_AUTH"] = "stdin-secret"
+	env.envMap["KEYSTAT_USER"] = "ambient-user"
+	env.envMap["KEYSTAT_INSECURE"] = "true"
+	code, out, errOut := env.run("diff", authSrv.url(), authSrv.url())
+	if code == exitcode.OK || !strings.Contains(errOut, "NOAUTH") {
+		t.Fatalf("expected NOAUTH failure because ambient env credentials should not leak to ad-hoc diff URLs, got code=%d (stderr=%q out=%q)", code, errOut, out)
+	}
+
+	// Explicit --password-stdin must still apply even when ambient REDIS_PASSWORD is set.
+	env.envMap["REDIS_PASSWORD"] = "wrong-ambient-secret"
+	env.stdin = "stdin-secret\n"
+	code, _, errOut = env.run("--password-stdin", "diff", authSrv.url(), authSrv.url())
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("diff --password-stdin with ad-hoc URLs failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// Named profile in diff still resolves while ad-hoc side receives no ambient REDIS_PASSWORD.
+	var adHocAuthCalled bool
+	openSrv := startMockServer(t, func(args []string, authed *bool) string {
+		if strings.ToUpper(args[0]) == "AUTH" {
+			adHocAuthCalled = true
+			return "+OK\r\n"
+		}
+		if strings.ToUpper(args[0]) == "PING" {
+			return "+PONG\r\n"
+		}
+		if strings.ToUpper(args[0]) == "INFO" {
+			return bulk("valkey_version:8.0.2\r\nredis_mode:standalone\r\nrole:master\r\n")
+		}
+		if strings.ToUpper(args[0]) == "CONFIG" || strings.ToUpper(args[0]) == "ACL" || strings.ToUpper(args[0]) == "MODULE" {
+			return arr()
+		}
+		return "+OK\r\n"
+	})
+	env.stdin = ""
+	code, _, errOut = env.run("diff", openSrv.url(), openSrv.url())
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("diff open ad-hoc URLs failed: code=%d stderr=%q", code, errOut)
+	}
+	if adHocAuthCalled {
+		t.Fatal("ambient REDIS_PASSWORD leaked as AUTH to ad-hoc diff URL")
 	}
 }

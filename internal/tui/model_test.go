@@ -224,11 +224,13 @@ func (s *mockRESPServer) dispatch(w *bufio.Writer, args []string) {
 	case "XINFO":
 		if len(args) > 1 && strings.EqualFold(args[1], "STREAM") {
 			_, _ = w.WriteString("*8\r\n$6\r\nlength\r\n:42\r\n$6\r\ngroups\r\n:1\r\n$17\r\nlast-generated-id\r\n$15\r\n1734600000000-0\r\n$11\r\nfirst-entry\r\n*2\r\n$15\r\n1734500000000-0\r\n*2\r\n$2\r\nid\r\n$1\r\n1\r\n")
+		} else if len(args) > 1 && strings.EqualFold(args[1], "CONSUMERS") {
+			_, _ = w.WriteString("*1\r\n*6\r\n$4\r\nname\r\n$14\r\nworker-dead-03\r\n$7\r\npending\r\n:5\r\n$4\r\nidle\r\n:120000\r\n")
 		} else {
 			_, _ = w.WriteString("*1\r\n*10\r\n$4\r\nname\r\n$7\r\nworkers\r\n$9\r\nconsumers\r\n:2\r\n$7\r\npending\r\n:5\r\n$3\r\nlag\r\n:3\r\n$17\r\nlast-delivered-id\r\n$15\r\n1734600000000-0\r\n")
 		}
 	case "XPENDING":
-		_, _ = w.WriteString("*4\r\n:5\r\n$15\r\n1734599999000-0\r\n$15\r\n1734600000000-0\r\n*0\r\n")
+		_, _ = w.WriteString("*4\r\n:5\r\n$15\r\n1734599999000-0\r\n$15\r\n1734600000000-0\r\n*1\r\n*2\r\n$14\r\nworker-dead-03\r\n$1\r\n5\r\n")
 	case "XREVRANGE":
 		_, _ = w.WriteString("*1\r\n*2\r\n$15\r\n1734600000000-0\r\n*2\r\n$5\r\norder\r\n$4\r\n9001\r\n")
 	default:
@@ -309,16 +311,15 @@ func typeString(m Model, s string) Model {
 	return m
 }
 
-func runCmdToModel(m Model, cmd tea.Cmd) (Model, tea.Cmd) {
+func runCmdToModel(m Model, cmd tea.Cmd) Model {
 	if cmd == nil {
-		return m, nil
+		return m
 	}
 	msg := cmd()
 	if msg == nil {
-		return m, nil
+		return m
 	}
 	if batch, ok := msg.(tea.BatchMsg); ok {
-		var lastCmd tea.Cmd
 		for _, sub := range batch {
 			if sub == nil {
 				continue
@@ -331,14 +332,13 @@ func runCmdToModel(m Model, cmd tea.Cmd) (Model, tea.Cmd) {
 			if _, isTick := subMsg.(tickMsg); isTick {
 				continue
 			}
-			next, nc := m.Update(subMsg)
+			next, _ := m.Update(subMsg)
 			m = next.(Model)
-			lastCmd = nc
 		}
-		return m, lastCmd
+		return m
 	}
-	next, nc := m.Update(msg)
-	return next.(Model), nc
+	next, _ := m.Update(msg)
+	return next.(Model)
 }
 
 func TestInitialSnapshotAndWorkspaces(t *testing.T) {
@@ -355,7 +355,7 @@ func TestInitialSnapshotAndWorkspaces(t *testing.T) {
 		t.Fatal("Init returned nil cmd")
 	}
 	// Execute initial snapshot directly.
-	m, _ = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
+	m = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
 	if m.errMsg != "" {
 		t.Fatalf("unexpected error after snapshot: %s", m.errMsg)
 	}
@@ -384,7 +384,7 @@ func TestInitialSnapshotAndWorkspaces(t *testing.T) {
 			if !m.scanning || cmd == nil {
 				t.Fatal("expected initial prefix scan to auto-trigger on entering 2:Prefixes")
 			}
-			m, _ = runCmdToModel(m, cmd)
+			m = runCmdToModel(m, cmd)
 			if m.prefixRep == nil || len(m.prefixRep.Prefixes) == 0 {
 				t.Fatal("expected populated prefix report after initial scan")
 			}
@@ -406,7 +406,7 @@ func TestTriagePivotAndBreadcrumbPop(t *testing.T) {
 		HistoryPath:        filepath.Join(t.TempDir(), "history.jsonl"),
 		DisableOSClipboard: true,
 	})
-	m, _ = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
+	m = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
 	// Add a dominant no-TTL prefix so MISSING_TTL_DOMINANT_PREFIX merges into Triage.
 	m.prefixRep = &model.PrefixReport{
 		Prefixes: []model.PrefixStat{
@@ -512,7 +512,7 @@ func TestSplitInspectorZoomWrapAndStreamFetch(t *testing.T) {
 	srv := startMockRESPServer(t)
 	c := newTestClient(t, srv.addr, false, "")
 	m := NewModel(c, ui.NewStyles(true), Options{DisableOSClipboard: true})
-	m, _ = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
+	m = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
 
 	// Switch to 4:Streams and open split inspector with Space.
 	m, _ = sendKey(m, keyRune('4'))
@@ -524,11 +524,11 @@ func TestSplitInspectorZoomWrapAndStreamFetch(t *testing.T) {
 	if cmd == nil {
 		t.Fatal("expected async InspectKey cmd for stream inspector")
 	}
-	m, _ = runCmdToModel(m, cmd)
+	m = runCmdToModel(m, cmd)
 
 	joined := strings.Join(m.inspectorLines, "\n")
-	if !strings.Contains(joined, "workers") || !strings.Contains(joined, "1734600000000-0") {
-		t.Fatalf("expected consumer group and recent stream entry in inspector, got:\n%s", joined)
+	if !strings.Contains(joined, "workers") || !strings.Contains(joined, "1734600000000-0") || !strings.Contains(joined, "worker-dead-03 (5 pending, idle 2m)") {
+		t.Fatalf("expected consumer group, pending consumers, and recent stream entry in inspector, got:\n%s", joined)
 	}
 
 	// Tab focuses inspector, z toggles zoom, w toggles wrap.
@@ -624,7 +624,7 @@ func TestWorkbenchROBlockRWConfirmQuoteParserAndHistory(t *testing.T) {
 	if mRW.overlay != OverlayNone || cmd == nil {
 		t.Fatal("expected confirmation 'y' to close overlay and execute write")
 	}
-	mRW, _ = runCmdToModel(mRW, cmd)
+	mRW = runCmdToModel(mRW, cmd)
 	if mRW.wbLastErr != "" {
 		t.Fatalf("unexpected workbench write error: %s", mRW.wbLastErr)
 	}
@@ -663,7 +663,7 @@ func TestWorkbenchROBlockRWConfirmQuoteParserAndHistory(t *testing.T) {
 	}
 	mRW.wbInput.SetText("cache:item:42")
 	mRW, cmd = sendKey(mRW, keyCode(tea.KeyEnter))
-	mRW, _ = runCmdToModel(mRW, cmd)
+	mRW = runCmdToModel(mRW, cmd)
 	if mRW.wbLastInspect == nil || !mRW.wbLastInspect.Exists {
 		t.Fatalf("expected InspectKey result for cache:item:42, err=%q", mRW.wbLastErr)
 	}
@@ -741,7 +741,7 @@ func TestYankNoPasswordLeakageAndCommandPalette(t *testing.T) {
 		HistoryPath:        filepath.Join(t.TempDir(), "history.jsonl"),
 		DisableOSClipboard: true,
 	})
-	m, _ = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
+	m = runCmdToModel(m, m.fetchClusterCmd(m.fetchSeq))
 
 	// Switch to 3:Nodes, open Yank menu (y), press '3' for CLI command.
 	m, _ = sendKey(m, keyRune('3'))
@@ -1105,5 +1105,266 @@ func TestYankSortOverlaysAndNavigationCoverage(t *testing.T) {
 	_, ccCmd := sendKey(m, keyCtrl('c'))
 	if ccCmd == nil {
 		t.Fatal("ctrl+c should quit")
+	}
+}
+
+func TestWorkbenchRedactionROClientGuardAndUTF8EngineTag(t *testing.T) {
+	srv := startMockRESPServer(t)
+	secretTok := "sk-1234567890abcdef1234567890"
+	srv.mu.Lock()
+	srv.stringStore["secret:token"] = "bearer " + secretTok
+	srv.mu.Unlock()
+
+	c := newTestClient(t, srv.addr, true, "")
+	m := NewModel(c, ui.NewStyles(true), Options{
+		HistoryPath:        filepath.Join(t.TempDir(), "history.jsonl"),
+		DisableOSClipboard: true,
+	})
+	m.activeView = ViewWorkbench
+
+	// 1) CMD reply redaction via client.RedactReply before RESPText & JSON.
+	m.wbMode = WorkbenchCMD
+	m.wbInput.SetText("GET secret:token")
+	m, cmd := sendKey(m, keyCtrl('r'))
+	if cmd == nil {
+		t.Fatal("expected cmd for GET secret:token")
+	}
+	m = runCmdToModel(m, cmd)
+	outJoined := strings.Join(m.wbOutputLines, "\n")
+	if strings.Contains(outJoined, secretTok) || strings.Contains(m.wbRawJSON, secretTok) {
+		t.Fatalf("Workbench reply leaked secret token:\nout=%q\njson=%q", outJoined, m.wbRawJSON)
+	}
+	if !strings.Contains(outJoined, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in Workbench output, got: %q", outJoined)
+	}
+
+	// 2) INSPECT header & result command redact embedded tokens in key names.
+	m.setWorkbenchMode(WorkbenchInspect)
+	keyWithTok := "sess:" + secretTok
+	m.wbInput.SetText(keyWithTok)
+	m, cmd = sendKey(m, keyCtrl('r'))
+	if strings.Contains(m.wbLastHeader, secretTok) {
+		t.Fatalf("INSPECT loading header leaked secret token: %q", m.wbLastHeader)
+	}
+	m = runCmdToModel(m, cmd)
+	if strings.Contains(m.wbLastHeader, secretTok) {
+		t.Fatalf("INSPECT result header leaked secret token: %q", m.wbLastHeader)
+	}
+	if !strings.Contains(m.wbLastHeader, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in INSPECT header, got: %q", m.wbLastHeader)
+	}
+
+	// 3) :ro calls client.DisableWrite() in addition to setting m.readOnly.
+	if !c.Target().AllowWrite {
+		t.Fatal("expected AllowWrite=true before :ro")
+	}
+	m, _ = sendKey(m, keyRune(':'))
+	m = typeString(m, "ro")
+	m, _ = sendKey(m, keyCode(tea.KeyEnter))
+	if !m.readOnly {
+		t.Fatal("expected m.readOnly=true after :ro")
+	}
+	if c.Target().AllowWrite {
+		t.Fatal("expected client.Target().AllowWrite=false after :ro (DisableWrite)")
+	}
+
+	// 4) UTF-8 safe rune decoding in engineVersionModeTag.
+	m.doctorRep = &doctor.Report{
+		Summary: doctor.Summary{Engine: "éclair", Version: "1.0", Mode: "standalone"},
+	}
+	if got := m.engineVersionModeTag(); got != "Éclair 1.0 standalone" {
+		t.Fatalf("engineVersionModeTag() = %q, want %q", got, "Éclair 1.0 standalone")
+	}
+}
+
+func TestWorkbenchYankShellQuotingAndRenderedOutput(t *testing.T) {
+	m := seedPopulatedModel(ui.NewStyles(true), false)
+	m.activeView = ViewWorkbench
+
+	// CMD mode: shell metacharacters and passwords must be redacted & safely quoted.
+	m.wbMode = WorkbenchCMD
+	m.wbInput.SetText(`GET "foo $(whoami); rm -rf / | id"`)
+	m, _ = sendKey(m, keyRune('y'))
+	m, _ = sendKey(m, keyRune('3'))
+	if !strings.Contains(m.lastYanked, `'foo $(whoami); rm -rf / | id'`) {
+		t.Fatalf("expected shell-quoted argument in yanked CLI command, got: %q", m.lastYanked)
+	}
+
+	m.wbInput.SetText("AUTH supersecretpassword")
+	m, _ = sendKey(m, keyRune('y'))
+	m, _ = sendKey(m, keyRune('3'))
+	if strings.Contains(m.lastYanked, "supersecretpassword") || !strings.Contains(m.lastYanked, "'[REDACTED]'") {
+		t.Fatalf("expected redacted & quoted AUTH arg, got: %q", m.lastYanked)
+	}
+
+	// INSPECT mode: key with embedded token & shell metacharacters redacted and quoted.
+	secretTok := "sk-1234567890abcdef1234567890"
+	m.setWorkbenchMode(WorkbenchInspect)
+	m.wbInput.SetText("key $(id):" + secretTok)
+	m, _ = sendKey(m, keyRune('y'))
+	m, _ = sendKey(m, keyRune('3'))
+	if strings.Contains(m.lastYanked, secretTok) {
+		t.Fatalf("INSPECT CLI yank leaked token: %q", m.lastYanked)
+	}
+	if !strings.Contains(m.lastYanked, "TYPE 'key $(id):[REDACTED]'") {
+		t.Fatalf("expected quoted redacted TYPE command, got: %q", m.lastYanked)
+	}
+
+	// Option 4: Copy rendered output (ANSI stripped).
+	m.wbOutputLines = []string{
+		" " + m.styles.Key.Render("line1"),
+		" " + m.styles.Pass.Render("line2"),
+	}
+	m, _ = sendKey(m, keyRune('y'))
+	m, _ = sendKey(m, keyRune('4'))
+	if strings.Contains(m.lastYanked, "\x1b[") {
+		t.Fatalf("rendered output yank retained ANSI escapes: %q", m.lastYanked)
+	}
+	if !strings.Contains(m.lastYanked, "line1") || !strings.Contains(m.lastYanked, "line2") {
+		t.Fatalf("unexpected rendered output yank: %q", m.lastYanked)
+	}
+}
+
+func TestScrollClampingWorkbenchInspectorAndHelp(t *testing.T) {
+	m := seedPopulatedModel(ui.NewStyles(false), false)
+	m.width = 100
+	m.height = 20
+
+	// 1) Workbench output scroll clamping.
+	m.activeView = ViewWorkbench
+	lines := make([]string, 40)
+	for i := range lines {
+		lines[i] = fmt.Sprintf(" output line %02d", i+1)
+	}
+	m.wbOutputLines = lines
+	wantMaxWB := m.wbMaxScroll()
+	if wantMaxWB <= 0 || wantMaxWB >= len(lines) {
+		t.Fatalf("unexpected wbMaxScroll=%d for %d lines", wantMaxWB, len(lines))
+	}
+
+	m, _ = sendKey(m, keyRune('G'))
+	if m.wbScroll != wantMaxWB {
+		t.Fatalf("after G: wbScroll=%d, want %d", m.wbScroll, wantMaxWB)
+	}
+	// Further down presses stay clamped.
+	m, _ = sendKey(m, keyRune('j'))
+	m, _ = sendKey(m, keyCode(tea.KeyPgDown))
+	m, _ = sendKey(m, keyCtrl('d'))
+	m, _ = sendKey(m, keyRune(']'))
+	if m.wbScroll != wantMaxWB {
+		t.Fatalf("after down keys at bottom: wbScroll=%d, want %d", m.wbScroll, wantMaxWB)
+	}
+	// A single k immediately scrolls up 1 line.
+	m, _ = sendKey(m, keyRune('k'))
+	if m.wbScroll != wantMaxWB-1 {
+		t.Fatalf("single k after G: wbScroll=%d, want %d", m.wbScroll, wantMaxWB-1)
+	}
+
+	// 2) Focused Split Inspector scroll clamping.
+	m.activeView = ViewTriage
+	m.inspectorOpen = true
+	m.inspectorFocused = true
+	m.inspectorLines = lines
+	wantMaxInsp := m.inspectorMaxScroll()
+	m, _ = sendKey(m, keyRune('G'))
+	if m.inspectorScroll != wantMaxInsp {
+		t.Fatalf("inspector G: scroll=%d, want %d", m.inspectorScroll, wantMaxInsp)
+	}
+	m, _ = sendKey(m, keyRune('j'))
+	m, _ = sendKey(m, keyRune(']'))
+	if m.inspectorScroll != wantMaxInsp {
+		t.Fatalf("inspector down at bottom: scroll=%d, want %d", m.inspectorScroll, wantMaxInsp)
+	}
+	m, _ = sendKey(m, keyRune('k'))
+	if m.inspectorScroll != wantMaxInsp-1 {
+		t.Fatalf("inspector single k after G: scroll=%d, want %d", m.inspectorScroll, wantMaxInsp-1)
+	}
+
+	// 3) Help overlay scroll clamping.
+	m.inspectorOpen = false
+	m.inspectorFocused = false
+	m, _ = sendKey(m, keyRune('?'))
+	wantMaxHelp := m.helpMaxScroll()
+	m, _ = sendKey(m, keyRune('G'))
+	if m.helpScroll != wantMaxHelp {
+		t.Fatalf("help G: scroll=%d, want %d", m.helpScroll, wantMaxHelp)
+	}
+	m, _ = sendKey(m, keyRune('j'))
+	m, _ = sendKey(m, keyRune(']'))
+	if m.helpScroll != wantMaxHelp {
+		t.Fatalf("help down at bottom: scroll=%d, want %d", m.helpScroll, wantMaxHelp)
+	}
+	if wantMaxHelp > 0 {
+		m, _ = sendKey(m, keyRune('k'))
+		if m.helpScroll != wantMaxHelp-1 {
+			t.Fatalf("help single k after G: scroll=%d, want %d", m.helpScroll, wantMaxHelp-1)
+		}
+	}
+}
+
+func TestWorkbenchModeBuffersEditBadgeScrollPosAndOverlays(t *testing.T) {
+	m := seedPopulatedModel(ui.NewStyles(false), false)
+	m.width = 90
+	m.height = 20
+	m.activeView = ViewWorkbench
+
+	// Separate CMD vs INSPECT saved inputs across mode toggles.
+	m.wbMode = WorkbenchCMD
+	m.wbInput.SetText("SCAN 0 MATCH * COUNT 20")
+	m, _ = sendKey(m, keyRune('m'))
+	if m.wbMode != WorkbenchInspect || m.wbInput.Text() != "" {
+		t.Fatalf("toggling CMD->INSPECT left stale text: mode=%v text=%q", m.wbMode, m.wbInput.Text())
+	}
+	m.wbInput.SetText("cache:item:42")
+	m, _ = sendKey(m, keyRune('m'))
+	if m.wbMode != WorkbenchCMD || m.wbInput.Text() != "SCAN 0 MATCH * COUNT 20" {
+		t.Fatalf("toggling INSPECT->CMD lost CMD text: mode=%v text=%q", m.wbMode, m.wbInput.Text())
+	}
+	m, _ = sendKey(m, keyRune('m'))
+	if m.wbMode != WorkbenchInspect || m.wbInput.Text() != "cache:item:42" {
+		t.Fatalf("toggling CMD->INSPECT lost INSPECT text: mode=%v text=%q", m.wbMode, m.wbInput.Text())
+	}
+
+	// [EDIT] badge when focused + scroll range on OUTPUT band.
+	lines := make([]string, 30)
+	for i := range lines {
+		lines[i] = fmt.Sprintf(" row %d", i+1)
+	}
+	m.wbOutputLines = lines
+	m.wbEditing = true
+	rendered := m.View().Content
+	if !strings.Contains(rendered, "[EDIT]") {
+		t.Fatalf("expected [EDIT] badge when editing Workbench input:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "1-14/30") {
+		t.Fatalf("expected scroll range 1-14/30 in OUTPUT band:\n%s", rendered)
+	}
+	m.wbEditing = false
+
+	// Backspace closes OverlayHelp, OverlayProfiles, OverlayYank, OverlaySort.
+	for _, ov := range []OverlayID{OverlayHelp, OverlayProfiles, OverlayYank, OverlaySort} {
+		m.activeView = ViewNodes
+		m.overlay = ov
+		m, _ = sendKey(m, keyCode(tea.KeyBackspace))
+		if m.overlay != OverlayNone {
+			t.Fatalf("Backspace failed to close overlay %v", ov)
+		}
+	}
+
+	// OverlaySort: r/R do NOT reverse or close; S reverses and closes.
+	m.activeView = ViewNodes
+	descBefore := m.tableStates[ViewNodes].SortDesc
+	m, _ = sendKey(m, keyRune('s'))
+	m, _ = sendKey(m, keyRune('r'))
+	if m.overlay != OverlaySort || m.tableStates[ViewNodes].SortDesc != descBefore {
+		t.Fatal("r inside OverlaySort should not reverse or close")
+	}
+	m, _ = sendKey(m, keyRune('R'))
+	if m.overlay != OverlaySort || m.tableStates[ViewNodes].SortDesc != descBefore {
+		t.Fatal("R inside OverlaySort should not reverse or close")
+	}
+	m, _ = sendKey(m, keyRune('S'))
+	if m.overlay != OverlayNone || m.tableStates[ViewNodes].SortDesc == descBefore {
+		t.Fatal("S inside OverlaySort should reverse direction and close")
 	}
 }

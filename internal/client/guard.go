@@ -11,7 +11,6 @@ import (
 var safeSingleWordCommands = map[string]bool{
 	"PING":             true,
 	"ECHO":             true,
-	"QUIT":             true,
 	"INFO":             true,
 	"ROLE":             true,
 	"DBSIZE":           true,
@@ -84,11 +83,6 @@ var safeSingleWordCommands = map[string]bool{
 	"DUMP":             true,
 	"LCS":              true,
 	"RANDOMKEY":        true,
-	"EVAL_RO":          true,
-	"EVALSHA_RO":       true,
-	"FCALL_RO":         true,
-	"READONLY":         true,
-	"READWRITE":        true,
 	"FT._LIST":         true,
 	"FT.INFO":          true,
 	"FT.SEARCH":        true,
@@ -110,7 +104,6 @@ var safeSubcommands = map[string]map[string]bool{
 		"INFO":    true,
 		"ID":      true,
 		"GETNAME": true,
-		"CAPA":    true,
 	},
 	"ACL": {
 		"LIST":    true,
@@ -225,6 +218,12 @@ func CheckCommand(args []string, allowWrite bool) error {
 		return exitcode.New(
 			exitcode.BadRequest,
 			"DEBUG is blocked in read-only mode; pass --allow-write to run DEBUG",
+			nil,
+		)
+	case "EVAL_RO", "EVALSHA_RO", "FCALL_RO":
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("%s is blocked in read-only mode because Lua/Function execution can run KEYS or stall the single-threaded event loop; pass --allow-write to run %s", cmd, cmd),
 			nil,
 		)
 	case "XREAD":

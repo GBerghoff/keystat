@@ -11,7 +11,9 @@ import (
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"encoding/pem"
+	"errors"
 	"fmt"
+	"io"
 	"math"
 	"math/big"
 	"net"
@@ -127,6 +129,9 @@ func TestCheckCommand(t *testing.T) {
 		{[]string{"KEYS", "*"}, "KEYS is blocked in read-only mode because it stalls single-threaded Valkey/Redis; use 'keystat prefixes' or 'keystat inspect' (or pass --allow-write)"},
 		{[]string{"monitor"}, "MONITOR is blocked in read-only mode because it degrades production throughput; pass --allow-write to run MONITOR"},
 		{[]string{"DEBUG", "SLEEP", "1"}, "DEBUG is blocked in read-only mode; pass --allow-write to run DEBUG"},
+		{[]string{"EVAL_RO", "return 1", "0"}, "EVAL_RO is blocked in read-only mode because Lua/Function execution can run KEYS or stall the single-threaded event loop; pass --allow-write to run EVAL_RO"},
+		{[]string{"EVALSHA_RO", "abc", "0"}, "EVALSHA_RO is blocked in read-only mode because Lua/Function execution can run KEYS or stall the single-threaded event loop; pass --allow-write to run EVALSHA_RO"},
+		{[]string{"FCALL_RO", "fn", "0"}, "FCALL_RO is blocked in read-only mode because Lua/Function execution can run KEYS or stall the single-threaded event loop; pass --allow-write to run FCALL_RO"},
 	}
 	for _, tc := range explicit {
 		err := CheckCommand(tc.args, false)
@@ -145,8 +150,6 @@ func TestCheckCommand(t *testing.T) {
 		{"XREAD", "COUNT", "10", "STREAMS", "s", "0-0"},
 		{"JSON.GET", "doc", "$"},
 		{"FT.SEARCH", "idx", "*"},
-		{"EVAL_RO", "return 1", "0"},
-		{"READONLY"},
 		{"CONFIG", "GET", "maxmemory"},
 		{"CLIENT", "LIST"},
 		{"ACL", "LIST"},
@@ -187,6 +190,13 @@ func TestCheckCommand(t *testing.T) {
 		{"MODULE", "LOAD", "/tmp/x.so"},
 		{"SCRIPT", "FLUSH"},
 		{"EVAL", "return 1", "0"},
+		{"EVAL_RO", "return 1", "0"},
+		{"EVALSHA_RO", "deadbeef", "0"},
+		{"FCALL_RO", "myfn", "0"},
+		{"QUIT"},
+		{"READONLY"},
+		{"READWRITE"},
+		{"CLIENT", "CAPA", "redirect"},
 		{"EVIL\x1b[31mCMD"},
 	}
 	for _, cmd := range blocked {
@@ -1028,17 +1038,10 @@ func TestStandaloneReplicaAndDiagnostics(t *testing.T) {
 	}
 }
 
-func TestStreamsAndInspectKey(t *testing.T) {
-	jsonStr := `{"user":"alice","url":"redis://admin:pw@db:6379/0"}`
-	// Construct a 64-dim float32 embedding vector (256 bytes, non-UTF8)
-	vecBytes := make([]byte, 64*4)
-	for i := range 64 {
-		binary.LittleEndian.PutUint32(vecBytes[i*4:], math.Float32bits(float32(i)*0.015-0.4))
-	}
-
+func TestStreams(t *testing.T) {
+	var failConsumers atomic.Bool
 	srv := startMockServer(t, nil, func(args []string) string {
-		cmd := strings.ToUpper(args[0])
-		switch cmd {
+		switch strings.ToUpper(args[0]) {
 		case "PING":
 			return "+PONG\r\n"
 		case "INFO":
@@ -1059,6 +1062,102 @@ func TestStreamsAndInspectKey(t *testing.T) {
 					bulk("last-entry"), arr(bulk("1700000000000-0"), arr(bulk("a"), bulk("2"))),
 				)
 			}
+			if strings.EqualFold(args[1], "CONSUMERS") {
+				if failConsumers.Load() {
+					return "-NOPERM no access to XINFO CONSUMERS\r\n"
+				}
+				return arr(
+					arr(bulk("name"), bulk("worker-b"), bulk("pending"), ":2\r\n", bulk("idle"), ":5000\r\n"),
+					arr(bulk("name"), bulk("worker-a"), bulk("pending"), ":2\r\n", bulk("idle"), ":15000\r\n"),
+					arr(bulk("name"), bulk("worker-dead\x1b[31m"), bulk("pending"), ":3\r\n", bulk("idle"), ":120000\r\n"),
+					arr(bulk("name"), bulk("worker-idle"), bulk("pending"), ":0\r\n", bulk("idle"), ":900000\r\n"),
+				)
+			}
+			return arr(arr(
+				bulk("name"), bulk("workers"),
+				bulk("consumers"), ":4\r\n",
+				bulk("pending"), ":5\r\n",
+				bulk("lag"), ":12\r\n",
+				bulk("last-delivered-id"), bulk("1700000000000-0"),
+				bulk("entries-read"), ":30\r\n",
+			))
+		case "XPENDING":
+			return arr(
+				":7\r\n",
+				bulk("1699999999100-0"),
+				bulk("1699999999900-0"),
+				arr(
+					arr(bulk("worker-b"), bulk("2")),
+					arr(bulk("worker-dead\x1b[31m"), bulk("3")),
+					arr(bulk("worker-zero"), bulk("0")),
+				),
+			)
+		default:
+			return "+OK\r\n"
+		}
+	})
+
+	c, err := New(&config.ResolvedTarget{Addr: srv.addr()})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	ctx := context.Background()
+
+	streams, err := c.Streams(ctx, "", 0)
+	if err != nil || len(streams) != 1 {
+		t.Fatalf("Streams failed: %+v err=%v", streams, err)
+	}
+	st := streams[0]
+	if st.Length != 42 || st.TotalPending != 7 || st.MaxLag != 12 || len(st.Groups) != 1 || st.Groups[0].PendingMinID != "1699999999100-0" {
+		t.Fatalf("unexpected StreamInfo: %+v", st)
+	}
+	gotPC := st.Groups[0].PendingConsumers
+	if len(gotPC) != 3 {
+		t.Fatalf("expected 3 pending consumers, got %+v", gotPC)
+	}
+	if gotPC[0].Name != "worker-dead" || gotPC[0].Pending != 3 || gotPC[0].IdleMs != 120000 {
+		t.Fatalf("unexpected first pending consumer: %+v", gotPC[0])
+	}
+	if gotPC[1].Name != "worker-a" || gotPC[1].Pending != 2 || gotPC[1].IdleMs != 15000 {
+		t.Fatalf("unexpected second pending consumer (tie-broken by idle): %+v", gotPC[1])
+	}
+	if gotPC[2].Name != "worker-b" || gotPC[2].Pending != 2 || gotPC[2].IdleMs != 5000 {
+		t.Fatalf("unexpected third pending consumer: %+v", gotPC[2])
+	}
+
+	// Fallback gracefully when XINFO CONSUMERS fails: XPENDING consumer breakdown still populated.
+	failConsumers.Store(true)
+	streams, err = c.Streams(ctx, "", 0)
+	if err != nil || len(streams) != 1 {
+		t.Fatalf("Streams fallback failed: %+v err=%v", streams, err)
+	}
+	fallbackPC := streams[0].Groups[0].PendingConsumers
+	if len(fallbackPC) != 2 || fallbackPC[0].Name != "worker-dead" || fallbackPC[0].Pending != 3 || fallbackPC[0].IdleMs != 0 {
+		t.Fatalf("unexpected fallback pending consumers: %+v", fallbackPC)
+	}
+}
+
+func inspectKeyMockHandler(jsonStr string, vecBytes []byte) func(args []string) string {
+	keyTypes := map[string]string{
+		"missing":       "none",
+		"str:json":      "string",
+		"str:bin":       "string",
+		"str:vec":       "string",
+		"hash:1":        "hash",
+		"list:1":        "list",
+		"set:1":         "set",
+		"zset:1":        "zset",
+		"orders:events": "stream",
+		"doc:1":         "ReJSON-RL",
+	}
+	return func(args []string) string {
+		switch strings.ToUpper(args[0]) {
+		case "PING":
+			return "+PONG\r\n"
+		case "XLEN":
+			return ":42\r\n"
+		case "XINFO":
 			return arr(arr(
 				bulk("name"), bulk("workers"),
 				bulk("consumers"), ":3\r\n",
@@ -1067,32 +1166,11 @@ func TestStreamsAndInspectKey(t *testing.T) {
 				bulk("last-delivered-id"), bulk("1700000000000-0"),
 				bulk("entries-read"), ":30\r\n",
 			))
-		case "XPENDING":
-			return arr(":7\r\n", bulk("1699999999100-0"), bulk("1699999999900-0"), arr())
 		case "XREVRANGE":
 			return arr(arr(bulk("1700000000000-0"), arr(bulk("event"), bulk("paid"), bulk("url"), bulk("https://user:pass@example.com/hook"))))
 		case "TYPE":
-			switch args[1] {
-			case "missing":
-				return "+none\r\n"
-			case "str:json":
-				return "+string\r\n"
-			case "str:bin":
-				return "+string\r\n"
-			case "str:vec":
-				return "+string\r\n"
-			case "hash:1":
-				return "+hash\r\n"
-			case "list:1":
-				return "+list\r\n"
-			case "set:1":
-				return "+set\r\n"
-			case "zset:1":
-				return "+zset\r\n"
-			case "orders:events":
-				return "+stream\r\n"
-			case "doc:1":
-				return "+ReJSON-RL\r\n"
+			if typ, ok := keyTypes[args[1]]; ok {
+				return "+" + typ + "\r\n"
 			}
 		case "PTTL":
 			return ":60000\r\n"
@@ -1148,24 +1226,24 @@ func TestStreamsAndInspectKey(t *testing.T) {
 			return bulk(`[{"a":1,"b":"https://u:p@host/x"}]`)
 		}
 		return "+OK\r\n"
-	})
+	}
+}
 
+func TestInspectKey(t *testing.T) {
+	jsonStr := `{"user":"alice","url":"redis://admin:pw@db:6379/0"}`
+	// Construct a 64-dim float32 embedding vector (256 bytes, non-UTF8)
+	vecBytes := make([]byte, 64*4)
+	for i := range 64 {
+		binary.LittleEndian.PutUint32(vecBytes[i*4:], math.Float32bits(float32(i)*0.015-0.4))
+	}
+
+	srv := startMockServer(t, nil, inspectKeyMockHandler(jsonStr, vecBytes))
 	c, err := New(&config.ResolvedTarget{Addr: srv.addr()})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	defer func() { _ = c.Close() }()
 	ctx := context.Background()
-
-	// Streams
-	streams, err := c.Streams(ctx, "", 0)
-	if err != nil || len(streams) != 1 {
-		t.Fatalf("Streams failed: %+v err=%v", streams, err)
-	}
-	st := streams[0]
-	if st.Length != 42 || st.TotalPending != 7 || st.MaxLag != 12 || len(st.Groups) != 1 || st.Groups[0].PendingMinID != "1699999999100-0" {
-		t.Fatalf("unexpected StreamInfo: %+v", st)
-	}
 
 	// Inspect missing key
 	ins, err := c.InspectKey(ctx, "missing", 10)
@@ -1478,5 +1556,337 @@ func TestStreamsMultiPageAndInspectHelpers(t *testing.T) {
 	}
 	if f := parseFloat64("bad"); f != 0 {
 		t.Fatalf("parseFloat64 bad = %f", f)
+	}
+}
+
+func TestTLSIPHandshakeAndUnpinnedHostnameRefusal(t *testing.T) {
+	tmpDir := t.TempDir()
+	caPEM, serverCert, _, _ := generateTestPKI(t)
+	caPath := filepath.Join(tmpDir, "ca.pem")
+	_ = os.WriteFile(caPath, caPEM, 0o600)
+
+	serverTLS := &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{serverCert},
+	}
+	srv := startMockServer(t, serverTLS, func(args []string) string {
+		if strings.EqualFold(args[0], "GET") && len(args) > 1 && args[1] == "redir" {
+			return "-MOVED 100 evil.example.com:6379\r\n"
+		}
+		return "+PONG\r\n"
+	})
+
+	// Connecting to 127.0.0.1 with --cacert and empty ServerName validates IP SAN.
+	c, err := New(&config.ResolvedTarget{
+		Addr:    srv.addr(),
+		TLS:     true,
+		CACert:  caPath,
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("New TLS IP client: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	val, err := c.Do(context.Background(), "PING")
+	if err != nil || val.AsString() != "PONG" {
+		t.Fatalf("TLS IP-literal PING failed: val=%+v err=%v", val, err)
+	}
+
+	// Redirect from IP target without --sni to an unpinned hostname MUST be refused.
+	_, err = c.Do(context.Background(), "GET", "redir")
+	if err == nil || exitcode.CodeOf(err) != exitcode.Connection || !strings.Contains(err.Error(), "unpinned hostname without --sni") {
+		t.Fatalf("expected unpinned TLS hostname redirect refusal, got %v", err)
+	}
+}
+
+func TestPeerAddrValidationSSRFAndTopologyCap(t *testing.T) {
+	cTCP, _ := New(&config.ResolvedTarget{Network: "tcp", Addr: "127.0.0.1:6379"})
+	cUnix, _ := New(&config.ResolvedTarget{Network: "unix", Addr: "/tmp/valkey.sock"})
+	cLinkLocal, _ := New(&config.ResolvedTarget{Network: "tcp", Addr: "169.254.1.10:6379"})
+
+	if err := cUnix.validatePeerAddr("127.0.0.1:6379"); exitcode.CodeOf(err) != exitcode.Connection {
+		t.Fatalf("expected unix socket peer redirect refused, got %v", err)
+	}
+	for _, bad := range []string{"", "no-port", ":6379", "127.0.0.1:0", "127.0.0.1:70000", "127.0.0.1:abc"} {
+		if err := cTCP.validatePeerAddr(bad); exitcode.CodeOf(err) != exitcode.Connection {
+			t.Fatalf("expected invalid peer addr %q refused, got %v", bad, err)
+		}
+	}
+	for _, ll := range []string{"169.254.169.254:6379", "[::ffff:169.254.169.254]:6379", "[fe80::1]:6379", "[fe80::1%eth0]:6379"} {
+		if err := cTCP.validatePeerAddr(ll); err == nil || !strings.Contains(err.Error(), "link-local") {
+			t.Fatalf("expected link-local %q refused, got %v", ll, err)
+		}
+	}
+	if err := cLinkLocal.validatePeerAddr("169.254.1.11:6379"); err != nil {
+		t.Fatalf("link-local initial target should allow link-local peer, got %v", err)
+	}
+
+	// MOVED redirect to link-local metadata IP blocked.
+	srvMoved := startMockServer(t, nil, func(_ []string) string {
+		return "-MOVED 42 169.254.169.254:6379\r\n"
+	})
+	cMoved, _ := New(&config.ResolvedTarget{Addr: srvMoved.addr(), Timeout: 2 * time.Second})
+	defer func() { _ = cMoved.Close() }()
+	if _, err := cMoved.Do(context.Background(), "GET", "k"); err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Fatalf("expected MOVED link-local refused, got %v", err)
+	}
+
+	// Sentinel master discovery returning link-local IP blocked.
+	srvSent := startMockServer(t, nil, func(_ []string) string {
+		return arr(bulk("169.254.169.254"), bulk("6379"))
+	})
+	cSent, _ := New(&config.ResolvedTarget{Addr: srvSent.addr(), SentinelMaster: "mymaster", Timeout: 2 * time.Second})
+	defer func() { _ = cSent.Close() }()
+	if _, err := cSent.Do(context.Background(), "PING"); err == nil || !strings.Contains(err.Error(), "link-local") {
+		t.Fatalf("expected Sentinel link-local master refused, got %v", err)
+	}
+
+	// INFO slave0 link-local peer recorded as error without dialing, and replica count capped at maxTopologyNodes.
+	var infoBuilder strings.Builder
+	infoBuilder.WriteString("role:master\r\n")
+	infoBuilder.WriteString("slave0:ip=169.254.169.254,port=6379,state=online\r\n")
+	for i := 1; i <= maxTopologyNodes+10; i++ {
+		fmt.Fprintf(&infoBuilder, "slave%d:ip=169.254.169.254,port=%d,state=online\r\n", i, 10000+i)
+	}
+	srvTopo := startMockServer(t, nil, func(args []string) string {
+		if strings.EqualFold(args[0], "PING") {
+			return "+PONG\r\n"
+		}
+		return bulk(infoBuilder.String())
+	})
+	cTopo, _ := New(&config.ResolvedTarget{Addr: srvTopo.addr(), Timeout: 2 * time.Second})
+	defer func() { _ = cTopo.Close() }()
+	topo, err := cTopo.DiscoverTopology(context.Background())
+	if err != nil {
+		t.Fatalf("DiscoverTopology standalone error: %v", err)
+	}
+	if len(topo.Nodes) != maxTopologyNodes {
+		t.Fatalf("standalone topology nodes = %d, want capped at %d", len(topo.Nodes), maxTopologyNodes)
+	}
+	foundLLRefusal := false
+	for _, n := range topo.Nodes {
+		if strings.Contains(n.Err, "link-local") {
+			foundLLRefusal = true
+			break
+		}
+	}
+	if !foundLLRefusal {
+		t.Fatal("expected link-local refusal recorded on replica node snapshot")
+	}
+}
+
+func TestDiscoverTopologyPreservesAuthAndMapNetErrorDeduplicates(t *testing.T) {
+	srvAuth := startMockServer(t, nil, func(_ []string) string {
+		return "-WRONGPASS invalid username-password pair\r\n"
+	})
+	cAuth, _ := New(&config.ResolvedTarget{Addr: srvAuth.addr(), Password: "bad", Timeout: 2 * time.Second})
+	defer func() { _ = cAuth.Close() }()
+
+	_, err := cAuth.DiscoverTopology(context.Background())
+	if err == nil || exitcode.CodeOf(err) != exitcode.Auth {
+		t.Fatalf("DiscoverTopology WRONGPASS code = %d (%v), want exitcode.Auth (%d)", exitcode.CodeOf(err), err, exitcode.Auth)
+	}
+
+	// mapNetError should print underlying error ONCE, redact secrets, and preserve errors.Is.
+	baseErr := fmt.Errorf("read failed for redis://u:secretpass@host:6379: %w", io.EOF)
+	mapped := mapNetError("read reply", baseErr)
+	if exitcode.CodeOf(mapped) != exitcode.Connection {
+		t.Fatalf("mapNetError code = %d, want Connection", exitcode.CodeOf(mapped))
+	}
+	if !errors.Is(mapped, io.EOF) {
+		t.Fatalf("mapNetError lost errors.Is(io.EOF)")
+	}
+	msg := mapped.Error()
+	if strings.Contains(msg, "secretpass") {
+		t.Fatalf("mapNetError leaked secret: %q", msg)
+	}
+	if strings.Count(msg, "read failed") != 1 {
+		t.Fatalf("mapNetError duplicated error message: %q", msg)
+	}
+}
+
+func TestConnPoolPoisoningPrevention(t *testing.T) {
+	srv := startMockServer(t, nil, func(args []string) string {
+		switch strings.ToUpper(args[0]) {
+		case "PING":
+			return "+PONG\r\n"
+		case "SELECT", "CLIENT":
+			return "+OK\r\n"
+		default:
+			return "+OK\r\n"
+		}
+	})
+	c, _ := New(&config.ResolvedTarget{Addr: srv.addr(), AllowWrite: true, Timeout: 2 * time.Second})
+	defer func() { _ = c.Close() }()
+	ctx := context.Background()
+
+	// Normal command returns connection to idle pool.
+	if _, err := c.Do(ctx, "PING"); err != nil {
+		t.Fatalf("PING failed: %v", err)
+	}
+	c.mu.Lock()
+	idleAfterPing := len(c.pools[srv.addr()].idle)
+	c.mu.Unlock()
+	if idleAfterPing != 1 {
+		t.Fatalf("expected 1 idle conn after PING, got %d", idleAfterPing)
+	}
+
+	// State-mutating command closes connection instead of returning to idle pool.
+	if _, err := c.Do(ctx, "SELECT", "3"); err != nil {
+		t.Fatalf("SELECT failed: %v", err)
+	}
+	c.mu.Lock()
+	idleAfterSelect := len(c.pools[srv.addr()].idle)
+	c.mu.Unlock()
+	if idleAfterSelect != 0 {
+		t.Fatalf("expected 0 idle conns after SELECT, got %d", idleAfterSelect)
+	}
+}
+
+func TestRedactReplyAndInspectKeySanitizeType(t *testing.T) {
+	// 1. CONFIG GET (RESP2 flat array and RESP3 map).
+	cfgArr := resp.Value{
+		Kind: resp.KindArray,
+		Elems: []resp.Value{
+			{Kind: resp.KindBulkString, Bytes: []byte("requirepass")},
+			{Kind: resp.KindBulkString, Bytes: []byte("hunter2")},
+			{Kind: resp.KindBulkString, Bytes: []byte("masterauth")},
+			{Kind: resp.KindBulkString, Bytes: []byte("")},
+			{Kind: resp.KindBulkString, Bytes: []byte("maxmemory-policy")},
+			{Kind: resp.KindBulkString, Bytes: []byte("allkeys-lru")},
+		},
+	}
+	gotCfgArr := RedactReply([]string{"CONFIG", "GET", "*"}, cfgArr)
+	if gotCfgArr.Elems[1].AsString() != redact.RedactedPlaceholder || gotCfgArr.Elems[3].AsString() != "" || gotCfgArr.Elems[5].AsString() != "allkeys-lru" {
+		t.Fatalf("unexpected CONFIG GET RESP2 redaction: %+v", gotCfgArr)
+	}
+
+	cfgMap := resp.Value{
+		Kind: resp.KindMap,
+		KV: []resp.KeyValue{
+			{Key: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("requirepass")}, Val: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("topsecret")}},
+			{Key: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("save")}, Val: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("3600 1")}},
+		},
+	}
+	gotCfgMap := RedactReply([]string{"config", "get", "*"}, cfgMap)
+	if gotCfgMap.KV[0].Val.AsString() != redact.RedactedPlaceholder || gotCfgMap.KV[1].Val.AsString() != "3600 1" {
+		t.Fatalf("unexpected CONFIG GET RESP3 redaction: %+v", gotCfgMap)
+	}
+
+	// 2. ACL LIST.
+	sha := strings.Repeat("ab", 32)
+	aclList := resp.Value{
+		Kind: resp.KindArray,
+		Elems: []resp.Value{
+			{Kind: resp.KindBulkString, Bytes: []byte("user app on #" + sha + " >plain !" + sha + " !get ~*")},
+		},
+	}
+	gotACL := RedactReply([]string{"ACL", "LIST"}, aclList)
+	aclStr := gotACL.Elems[0].AsString()
+	if strings.Contains(aclStr, sha) || strings.Contains(aclStr, "plain") || !strings.Contains(aclStr, "!get") {
+		t.Fatalf("unexpected ACL LIST redaction: %q", aclStr)
+	}
+
+	// 3. ACL GETUSER (RESP2 array and RESP3 map).
+	getUserArr := resp.Value{
+		Kind: resp.KindArray,
+		Elems: []resp.Value{
+			{Kind: resp.KindBulkString, Bytes: []byte("flags")},
+			{Kind: resp.KindArray, Elems: []resp.Value{{Kind: resp.KindBulkString, Bytes: []byte("on")}}},
+			{Kind: resp.KindBulkString, Bytes: []byte("passwords")},
+			{Kind: resp.KindArray, Elems: []resp.Value{
+				{Kind: resp.KindBulkString, Bytes: []byte(sha)},
+			}},
+		},
+	}
+	gotGU := RedactReply([]string{"ACL", "GETUSER", "app"}, getUserArr)
+	if gotGU.Elems[3].Elems[0].AsString() != redact.RedactedPlaceholder {
+		t.Fatalf("ACL GETUSER RESP2 password not redacted: %+v", gotGU)
+	}
+	getUserMap := resp.Value{
+		Kind: resp.KindMap,
+		KV: []resp.KeyValue{
+			{
+				Key: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("passwords")},
+				Val: resp.Value{Kind: resp.KindSet, Elems: []resp.Value{{Kind: resp.KindBulkString, Bytes: []byte(sha)}}},
+			},
+		},
+	}
+	gotGUMap := RedactReply([]string{"ACL", "GETUSER", "app"}, getUserMap)
+	if gotGUMap.KV[0].Val.Elems[0].AsString() != redact.RedactedPlaceholder {
+		t.Fatalf("ACL GETUSER RESP3 password not redacted: %+v", gotGUMap)
+	}
+
+	// 4. SLOWLOG GET.
+	slowlog := resp.Value{
+		Kind: resp.KindArray,
+		Elems: []resp.Value{
+			{
+				Kind: resp.KindArray,
+				Elems: []resp.Value{
+					{Kind: resp.KindInt, Int: 1},
+					{Kind: resp.KindInt, Int: 1700000000},
+					{Kind: resp.KindInt, Int: 500},
+					{
+						Kind: resp.KindArray,
+						Elems: []resp.Value{
+							{Kind: resp.KindBulkString, Bytes: []byte("AUTH")},
+							{Kind: resp.KindBulkString, Bytes: []byte("admin")},
+							{Kind: resp.KindBulkString, Bytes: []byte("s3cr3t")},
+						},
+					},
+				},
+			},
+		},
+	}
+	gotSL := RedactReply([]string{"SLOWLOG", "GET", "5"}, slowlog)
+	slCmd := gotSL.Elems[0].Elems[3].Elems
+	if slCmd[1].AsString() != "admin" || slCmd[2].AsString() != redact.RedactedPlaceholder {
+		t.Fatalf("SLOWLOG GET args not redacted: %+v", slCmd)
+	}
+
+	// 5. Fallback recursive redaction updates Str+Bytes for UTF-8 and preserves non-UTF8 binary.
+	rawBin := []byte{0xff, 0xfe, 0x00, 0x80}
+	mixed := resp.Value{
+		Kind: resp.KindArray,
+		Elems: []resp.Value{
+			{Kind: resp.KindBulkString, Bytes: rawBin},
+			{Kind: resp.KindBulkString, Bytes: []byte("key=sk-1234567890abcdefghij")},
+			{Kind: resp.KindError, Str: "ERR redis://u:pw@host:6379"},
+		},
+	}
+	gotMixed := RedactReply([]string{"GET", "x"}, mixed)
+	if string(gotMixed.Elems[0].Bytes) != string(rawBin) {
+		t.Fatalf("non-UTF8 binary bulk string was altered: %x", gotMixed.Elems[0].Bytes)
+	}
+	if strings.Contains(gotMixed.Elems[1].AsString(), "sk-1234") || gotMixed.Elems[1].Str != string(gotMixed.Elems[1].Bytes) {
+		t.Fatalf("UTF-8 bulk string not redacted across Str and Bytes: %+v", gotMixed.Elems[1])
+	}
+	if strings.Contains(gotMixed.Elems[2].Str, ":pw@") {
+		t.Fatalf("KindError not redacted: %q", gotMixed.Elems[2].Str)
+	}
+
+	// 6. InspectKey sanitizes ANSI escape sequences from Type.
+	srvType := startMockServer(t, nil, func(args []string) string {
+		switch strings.ToUpper(args[0]) {
+		case "TYPE":
+			return "+custom\x1b[31mtype\r\n"
+		case "PTTL":
+			return ":-1\r\n"
+		case "MEMORY", "OBJECT":
+			return ":10\r\n"
+		default:
+			return "+OK\r\n"
+		}
+	})
+	cType, _ := New(&config.ResolvedTarget{Addr: srvType.addr(), Timeout: 2 * time.Second})
+	defer func() { _ = cType.Close() }()
+	ins, err := cType.InspectKey(context.Background(), "k", 5)
+	if err != nil {
+		t.Fatalf("InspectKey error: %v", err)
+	}
+	if ins.Type != "customtype" || strings.Contains(ins.Type, "\x1b") {
+		t.Fatalf("InspectKey Type was not sanitized: %q", ins.Type)
 	}
 }

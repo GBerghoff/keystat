@@ -21,9 +21,42 @@ const (
 	// MaxDepth caps nested RESP aggregate recursion depth.
 	MaxDepth = 32
 
-	maxInitSliceCap = 1024
-	maxInitBufCap   = 64 << 10
+	maxInitSliceCap    = 1024
+	maxInitBufCap      = 64 << 10
+	maxHeaderLineBytes = 4096
+	maxSimpleLineBytes = 1 << 20
 )
+
+type readBudget struct {
+	remElements int
+	remBytes    int64
+}
+
+func newReadBudget() *readBudget {
+	return &readBudget{
+		remElements: MaxElements,
+		remBytes:    MaxBulkBytes,
+	}
+}
+
+func (b *readBudget) consumeElement() error {
+	if b.remElements <= 0 {
+		return fmt.Errorf("resp: cumulative elements exceed limit %d", MaxElements)
+	}
+	b.remElements--
+	return nil
+}
+
+func (b *readBudget) consumeBytes(n int64) error {
+	if n < 0 {
+		return nil
+	}
+	if n > b.remBytes {
+		return fmt.Errorf("resp: cumulative payload bytes exceed limit %d", MaxBulkBytes)
+	}
+	b.remBytes -= n
+	return nil
+}
 
 // Kind identifies the RESP2 or RESP3 wire type of a Value.
 type Kind uint8
@@ -353,10 +386,10 @@ func ReadValue(r *bufio.Reader) (Value, error) {
 	if r == nil {
 		return Value{}, errors.New("resp: nil reader")
 	}
-	return readValue(r, 0)
+	return readValue(r, 0, newReadBudget())
 }
 
-func readValue(r *bufio.Reader, depth int) (Value, error) {
+func readValue(r *bufio.Reader, depth int, budget *readBudget) (Value, error) {
 	if depth > MaxDepth {
 		return Value{}, fmt.Errorf("resp: maximum nesting depth %d exceeded", MaxDepth)
 	}
@@ -366,23 +399,29 @@ func readValue(r *bufio.Reader, depth int) (Value, error) {
 	}
 	switch prefix {
 	case '+':
-		line, err := readLine(r)
+		line, err := readLine(r, maxSimpleLineBytes)
 		if err != nil {
+			return Value{}, err
+		}
+		if err := budget.consumeBytes(int64(len(line))); err != nil {
 			return Value{}, err
 		}
 		return Value{Kind: KindSimpleString, Str: string(line)}, nil
 	case '-':
-		line, err := readLine(r)
+		line, err := readLine(r, maxSimpleLineBytes)
 		if err != nil {
+			return Value{}, err
+		}
+		if err := budget.consumeBytes(int64(len(line))); err != nil {
 			return Value{}, err
 		}
 		return Value{Kind: KindError, Str: string(line)}, nil
 	case ':':
 		return readIntValue(r)
 	case '$':
-		return readBulkString(r)
+		return readBulkString(r, budget)
 	case '*':
-		return readArrayLike(r, KindArray, depth)
+		return readArrayLike(r, KindArray, depth, budget)
 	case '_':
 		return readNull(r)
 	case '#':
@@ -390,30 +429,30 @@ func readValue(r *bufio.Reader, depth int) (Value, error) {
 	case ',':
 		return readDouble(r)
 	case '(':
-		return readBigNumber(r)
+		return readBigNumber(r, budget)
 	case '!':
-		return readBlobError(r)
+		return readBlobError(r, budget)
 	case '=':
-		return readVerbatimString(r)
+		return readVerbatimString(r, budget)
 	case '%':
-		return readMap(r, depth)
+		return readMap(r, depth, budget)
 	case '~':
-		return readArrayLike(r, KindSet, depth)
+		return readArrayLike(r, KindSet, depth, budget)
 	case '>':
-		return readArrayLike(r, KindArray, depth)
+		return readArrayLike(r, KindArray, depth, budget)
 	case '|':
 		// RESP3 attribute frame precedes the actual reply value.
-		if _, err := readMap(r, depth); err != nil {
+		if _, err := readMap(r, depth, budget); err != nil {
 			return Value{}, err
 		}
-		return readValue(r, depth+1)
+		return readValue(r, depth+1, budget)
 	default:
 		return Value{}, fmt.Errorf("resp: unexpected type prefix 0x%02x", prefix)
 	}
 }
 
 func readIntValue(r *bufio.Reader) (Value, error) {
-	line, err := readLine(r)
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -425,7 +464,7 @@ func readIntValue(r *bufio.Reader) (Value, error) {
 }
 
 func readNull(r *bufio.Reader) (Value, error) {
-	line, err := readLine(r)
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -436,7 +475,7 @@ func readNull(r *bufio.Reader) (Value, error) {
 }
 
 func readBool(r *bufio.Reader) (Value, error) {
-	line, err := readLine(r)
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -450,7 +489,7 @@ func readBool(r *bufio.Reader) (Value, error) {
 }
 
 func readDouble(r *bufio.Reader) (Value, error) {
-	line, err := readLine(r)
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
 		return Value{}, err
 	}
@@ -470,9 +509,12 @@ func readDouble(r *bufio.Reader) (Value, error) {
 	return Value{Kind: KindDouble, Float: f}, nil
 }
 
-func readBigNumber(r *bufio.Reader) (Value, error) {
-	line, err := readLine(r)
+func readBigNumber(r *bufio.Reader, budget *readBudget) (Value, error) {
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
+		return Value{}, err
+	}
+	if err := budget.consumeBytes(int64(len(line))); err != nil {
 		return Value{}, err
 	}
 	if !isValidBigNumber(line) {
@@ -500,13 +542,16 @@ func isValidBigNumber(b []byte) bool {
 	return true
 }
 
-func readBulkString(r *bufio.Reader) (Value, error) {
+func readBulkString(r *bufio.Reader, budget *readBudget) (Value, error) {
 	n, err := readLength(r, MaxBulkBytes, true)
 	if err != nil {
 		return Value{}, err
 	}
 	if n == -1 {
 		return Value{Kind: KindNull}, nil
+	}
+	if err := budget.consumeBytes(int64(n)); err != nil {
+		return Value{}, err
 	}
 	data, err := readBulkPayload(r, n)
 	if err != nil {
@@ -515,9 +560,12 @@ func readBulkString(r *bufio.Reader) (Value, error) {
 	return Value{Kind: KindBulkString, Bytes: data}, nil
 }
 
-func readBlobError(r *bufio.Reader) (Value, error) {
+func readBlobError(r *bufio.Reader, budget *readBudget) (Value, error) {
 	n, err := readLength(r, MaxBulkBytes, false)
 	if err != nil {
+		return Value{}, err
+	}
+	if err := budget.consumeBytes(int64(n)); err != nil {
 		return Value{}, err
 	}
 	data, err := readBulkPayload(r, n)
@@ -527,9 +575,12 @@ func readBlobError(r *bufio.Reader) (Value, error) {
 	return Value{Kind: KindError, Str: string(data)}, nil
 }
 
-func readVerbatimString(r *bufio.Reader) (Value, error) {
+func readVerbatimString(r *bufio.Reader, budget *readBudget) (Value, error) {
 	n, err := readLength(r, MaxBulkBytes, false)
 	if err != nil {
+		return Value{}, err
+	}
+	if err := budget.consumeBytes(int64(n)); err != nil {
 		return Value{}, err
 	}
 	data, err := readBulkPayload(r, n)
@@ -543,7 +594,7 @@ func readVerbatimString(r *bufio.Reader) (Value, error) {
 	return Value{Kind: KindVerbatimString, Str: string(data), Bytes: data}, nil
 }
 
-func readArrayLike(r *bufio.Reader, kind Kind, depth int) (Value, error) {
+func readArrayLike(r *bufio.Reader, kind Kind, depth int, budget *readBudget) (Value, error) {
 	n, err := readLength(r, MaxElements, true)
 	if err != nil {
 		return Value{}, err
@@ -551,9 +602,15 @@ func readArrayLike(r *bufio.Reader, kind Kind, depth int) (Value, error) {
 	if n == -1 {
 		return Value{Kind: KindNull}, nil
 	}
+	if n > budget.remElements {
+		return Value{}, fmt.Errorf("resp: cumulative elements exceed limit %d", MaxElements)
+	}
 	elems := make([]Value, 0, min(n, maxInitSliceCap))
 	for range n {
-		elem, err := readValue(r, depth+1)
+		if err := budget.consumeElement(); err != nil {
+			return Value{}, err
+		}
+		elem, err := readValue(r, depth+1, budget)
 		if err != nil {
 			return Value{}, err
 		}
@@ -562,7 +619,7 @@ func readArrayLike(r *bufio.Reader, kind Kind, depth int) (Value, error) {
 	return Value{Kind: kind, Elems: elems}, nil
 }
 
-func readMap(r *bufio.Reader, depth int) (Value, error) {
+func readMap(r *bufio.Reader, depth int, budget *readBudget) (Value, error) {
 	n, err := readLength(r, MaxElements, true)
 	if err != nil {
 		return Value{}, err
@@ -570,13 +627,19 @@ func readMap(r *bufio.Reader, depth int) (Value, error) {
 	if n == -1 {
 		return Value{Kind: KindNull}, nil
 	}
+	if n > budget.remElements {
+		return Value{}, fmt.Errorf("resp: cumulative elements exceed limit %d", MaxElements)
+	}
 	kvs := make([]KeyValue, 0, min(n, maxInitSliceCap))
 	for range n {
-		k, err := readValue(r, depth+1)
+		if err := budget.consumeElement(); err != nil {
+			return Value{}, err
+		}
+		k, err := readValue(r, depth+1, budget)
 		if err != nil {
 			return Value{}, err
 		}
-		v, err := readValue(r, depth+1)
+		v, err := readValue(r, depth+1, budget)
 		if err != nil {
 			return Value{}, err
 		}
@@ -586,7 +649,7 @@ func readMap(r *bufio.Reader, depth int) (Value, error) {
 }
 
 func readLength(r *bufio.Reader, maxLen int, allowNull bool) (int, error) {
-	line, err := readLine(r)
+	line, err := readLine(r, maxHeaderLineBytes)
 	if err != nil {
 		return 0, err
 	}
@@ -635,12 +698,12 @@ func readBulkPayload(r *bufio.Reader, n int) ([]byte, error) {
 	return data, nil
 }
 
-func readLine(r *bufio.Reader) ([]byte, error) {
+func readLine(r *bufio.Reader, maxLen int) ([]byte, error) {
 	var out []byte
 	for {
 		chunk, err := r.ReadSlice('\n')
-		if len(out)+len(chunk) > MaxBulkBytes+2 {
-			return nil, fmt.Errorf("resp: line length exceeds limit %d", MaxBulkBytes)
+		if len(out)+len(chunk) > maxLen+2 {
+			return nil, fmt.Errorf("resp: line length exceeds limit %d", maxLen)
 		}
 		if err == nil {
 			var line []byte

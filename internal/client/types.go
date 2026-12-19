@@ -85,6 +85,7 @@ type NodeSnapshot struct {
 	TotalKeys     int64       `json:"total_keys"`
 	Info          ServerInfo  `json:"info"`
 	Err           string      `json:"error,omitempty"`
+	rawErr        error
 }
 
 // Topology describes the discovered standalone, sentinel, or cluster deployment.
@@ -161,16 +162,24 @@ type ModuleInfo struct {
 	Path    string `json:"path,omitempty"`
 }
 
+// StreamConsumerInfo summarizes unacknowledged pending messages and idle duration for one consumer.
+type StreamConsumerInfo struct {
+	Name    string `json:"name"`
+	Pending int64  `json:"pending"`
+	IdleMs  int64  `json:"idle_ms,omitempty"`
+}
+
 // StreamGroupInfo captures consumer group backlog and lag details for a stream.
 type StreamGroupInfo struct {
-	Name            string `json:"name"`
-	Consumers       int64  `json:"consumers"`
-	Pending         int64  `json:"pending"`
-	Lag             int64  `json:"lag"`
-	LastDeliveredID string `json:"last_delivered_id,omitempty"`
-	EntriesRead     int64  `json:"entries_read,omitempty"`
-	PendingMinID    string `json:"pending_min_id,omitempty"`
-	PendingMaxID    string `json:"pending_max_id,omitempty"`
+	Name             string               `json:"name"`
+	Consumers        int64                `json:"consumers"`
+	Pending          int64                `json:"pending"`
+	Lag              int64                `json:"lag"`
+	LastDeliveredID  string               `json:"last_delivered_id,omitempty"`
+	EntriesRead      int64                `json:"entries_read,omitempty"`
+	PendingMinID     string               `json:"pending_min_id,omitempty"`
+	PendingMaxID     string               `json:"pending_max_id,omitempty"`
+	PendingConsumers []StreamConsumerInfo `json:"pending_consumers,omitempty"`
 }
 
 // StreamInfo summarizes metadata and consumer groups for a single stream key.

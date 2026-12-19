@@ -15,6 +15,8 @@ import (
 const (
 	// maxLZFUncompressed caps LZF and raw string allocations against decompression bombs.
 	maxLZFUncompressed = 128 << 20 // 128 MiB
+	// maxRDBKeyBytes caps decoded RDB key and AUX metadata strings to prevent prefix-map amplification.
+	maxRDBKeyBytes = 1 << 20 // 1 MiB
 
 	readBufSize      = 64 * 1024
 	chunkAllocSize   = 64 * 1024
@@ -168,11 +170,11 @@ func (sr *streamReader) readPlainLength(ctx string) (uint64, error) {
 	return val, nil
 }
 
-// readBoundedBytes reads exactly n bytes, growing incrementally to prevent allocation
+// readBoundedBytes reads exactly n bytes up to maxRDBKeyBytes, growing incrementally to prevent allocation
 // bombs when truncated streams declare large lengths.
 func (sr *streamReader) readBoundedBytes(n uint64, ctx string) ([]byte, error) {
-	if n > maxLZFUncompressed {
-		return nil, corruptErr("string length %d exceeds maximum %d while reading %s", n, maxLZFUncompressed, ctx)
+	if n > maxRDBKeyBytes {
+		return nil, corruptErr("string length %d exceeds maximum %d while reading %s", n, maxRDBKeyBytes, ctx)
 	}
 	if n == 0 {
 		return nil, nil
@@ -201,8 +203,9 @@ func (sr *streamReader) readBoundedBytes(n uint64, ctx string) ([]byte, error) {
 	return out, nil
 }
 
-// readString decodes an RDB string object (raw, integer-encoded, or LZF-compressed).
-func (sr *streamReader) readString(ctx string) (string, error) {
+// readKeyOrAuxString decodes an RDB key or AUX string object (raw, integer-encoded, or LZF-compressed)
+// capped at maxRDBKeyBytes.
+func (sr *streamReader) readKeyOrAuxString(ctx string) (string, error) {
 	length, isEncoded, err := sr.readLength(ctx)
 	if err != nil {
 		return "", err
@@ -269,8 +272,8 @@ func (sr *streamReader) readEncodedString(encType uint64, ctx string) (string, e
 		if err != nil {
 			return "", err
 		}
-		if ulen > maxLZFUncompressed {
-			return "", corruptErr("LZF uncompressed length %d exceeds cap %d", ulen, maxLZFUncompressed)
+		if ulen > maxRDBKeyBytes {
+			return "", corruptErr("LZF uncompressed length %d exceeds cap %d", ulen, maxRDBKeyBytes)
 		}
 		compressed, err := sr.readBoundedBytes(clen, ctx+" LZF payload")
 		if err != nil {

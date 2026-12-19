@@ -26,7 +26,7 @@ func NodesText(topo *client.Topology, st ui.Styles) string {
 		return b.String()
 	}
 
-	b.WriteString(renderNodesTable(topo.Nodes, st))
+	b.WriteString(renderNodesTable(topo.Nodes, hasClusterSlots(topo), st))
 	writeNodeErrors(&b, topo.Nodes, st)
 	return b.String()
 }
@@ -105,7 +105,7 @@ func renderTopologyHeader(topo *client.Topology, st ui.Styles) string {
 	return strings.Join(parts, "  ") + "\n"
 }
 
-func renderNodesTable(nodes []client.NodeSnapshot, st ui.Styles) string {
+func renderNodesTable(nodes []client.NodeSnapshot, isCluster bool, st ui.Styles) string {
 	cols := []tableCol{
 		{header: "ADDR", maxWidth: 32},
 		{header: "ROLE", maxWidth: 10},
@@ -124,7 +124,7 @@ func renderNodesTable(nodes []client.NodeSnapshot, st ui.Styles) string {
 		rows[i] = []string{
 			n.Addr,
 			nodeRoleLabel(n),
-			formatNodeShardSlots(n),
+			formatNodeShardSlots(n, isCluster),
 			FormatCount(nodeTotalKeys(n)),
 			formatNodeMemMax(n),
 			formatNodeFrag(n),
@@ -210,9 +210,9 @@ func nodeTotalKeys(n client.NodeSnapshot) int64 {
 	return n.Info.TotalKeys()
 }
 
-func formatNodeShardSlots(n client.NodeSnapshot) string {
+func formatNodeShardSlots(n client.NodeSnapshot, isCluster bool) string {
 	if len(n.Slots) == 0 && n.SlotCount == 0 {
-		if n.ShardIndex > 0 {
+		if isCluster || n.ShardIndex > 0 {
 			return fmt.Sprintf("s%d", n.ShardIndex)
 		}
 		return "-"

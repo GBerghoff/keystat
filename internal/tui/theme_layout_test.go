@@ -344,3 +344,127 @@ func TestHostileANSIAndBiDiKeysSanitized(t *testing.T) {
 		t.Fatalf("expected sanitized text 'evilREDkey' in output, got:\n%s", rendered)
 	}
 }
+
+func TestResponsiveSplitThresholdNarrowColumnsSortArrowsAndPolish(t *testing.T) {
+	// 1) Split threshold raised to 126: 120 uses top/bottom split, 126 uses side-by-side split.
+	m := seedPopulatedModel(ui.NewStyles(false), false)
+	m.activeView = ViewNodes
+	m.inspectorOpen = true
+	_ = m.syncInspectorForSelection(false)
+
+	m.width = 120
+	m.height = 24
+	v120 := m.View().Content
+	lines120 := strings.Split(v120, "\n")
+	if strings.Contains(lines120[2], "|") {
+		t.Fatalf("width=120 should use top/bottom split, not side-by-side:\n%s", lines120[2])
+	}
+
+	m.width = 126
+	m.height = 24
+	v126 := m.View().Content
+	lines126 := strings.Split(v126, "\n")
+	if !strings.Contains(lines126[2], "|") {
+		t.Fatalf("width=126 should use side-by-side split with divider:\n%s", lines126[2])
+	}
+
+	// 2) Shard 0 cluster replica displays "s0" in ViewNodes.
+	m.inspectorOpen = false
+	m.width = 100
+	m.height = 24
+	nodesView := m.View().Content
+	foundRep0 := false
+	for _, line := range strings.Split(nodesView, "\n") {
+		if strings.Contains(line, "10.0.1.11:6379") {
+			foundRep0 = true
+			if !strings.Contains(line, "s0") {
+				t.Fatalf("expected shard 0 cluster replica to display s0 in ViewNodes: %q", line)
+			}
+		}
+	}
+	if !foundRep0 {
+		t.Fatalf("replica row not found in ViewNodes:\n%s", nodesView)
+	}
+
+	// 3) Narrow-width column dropping (< 76) vs >= 76.
+	m.width = 74
+	narrowNodes := strings.Split(m.View().Content, "\n")[2]
+	if strings.Contains(narrowNodes, "SHARD") || strings.Contains(narrowNodes, "HIT%") {
+		t.Fatalf("width=74 Nodes should hide SHARD and HIT%%, got header: %q", narrowNodes)
+	}
+	m.width = 80
+	wideNodes := strings.Split(m.View().Content, "\n")[2]
+	if !strings.Contains(wideNodes, "SHARD") || !strings.Contains(wideNodes, "HIT%") {
+		t.Fatalf("width=80 Nodes should show SHARD and HIT%%, got header: %q", wideNodes)
+	}
+
+	m.activeView = ViewPrefixes
+	m.width = 74
+	narrowPfx := strings.Split(m.View().Content, "\n")[3]
+	if strings.Contains(narrowPfx, "IDLE_P50") {
+		t.Fatalf("width=74 Prefixes should hide IDLE_P50, got header: %q", narrowPfx)
+	}
+
+	m.activeView = ViewClients
+	m.width = 74
+	narrowCli := strings.Split(m.View().Content, "\n")[2]
+	if strings.Contains(narrowCli, "AGE") || strings.Contains(narrowCli, "FLAGS") {
+		t.Fatalf("width=74 Clients should hide AGE and FLAGS, got header: %q", narrowCli)
+	}
+
+	// 4) Sort arrow does not clip NO_TTL% or DURATION headers.
+	m.width = 100
+	m.activeView = ViewPrefixes
+	m.tableStates[ViewPrefixes] = TableState{SortCol: 5, SortDesc: true}
+	pfxHdr := strings.Split(m.View().Content, "\n")[3]
+	if !strings.Contains(pfxHdr, "NO_TTL%▼") {
+		t.Fatalf("expected unclipped NO_TTL%%▼ in Prefixes header, got: %q", pfxHdr)
+	}
+
+	m.activeView = ViewSlowlog
+	m.tableStates[ViewSlowlog] = TableState{SortCol: 2, SortDesc: true}
+	slwHdr := strings.Split(m.View().Content, "\n")[3]
+	if !strings.Contains(slwHdr, "DURATION▼") {
+		t.Fatalf("expected unclipped DURATION▼ in Slowlog header, got: %q", slwHdr)
+	}
+
+	// 5) 2:Prefixes polish: ±%.1f%%, 80x24 banner keeps R rescan(2k) · F deep(10k), empty hint, restingHints.
+	m.activeView = ViewPrefixes
+	m.width = 80
+	m.height = 24
+	pfx80 := m.View().Content
+	if !strings.Contains(pfx80, "±2.1%") {
+		t.Fatalf("expected ±2.1%% in Prefixes banner:\n%s", pfx80)
+	}
+	if !strings.Contains(pfx80, "R rescan(2k) · F deep(10k)") {
+		t.Fatalf("expected R rescan(2k) · F deep(10k) visible at 80x24:\n%s", pfx80)
+	}
+	hints := m.restingHints()
+	has17, hasQuit := false, false
+	for _, h := range hints {
+		if h[0] == "1-7" && h[1] == "view" {
+			has17 = true
+		}
+		if h[0] == "q" && h[1] == "quit" {
+			hasQuit = true
+		}
+	}
+	if !has17 || !hasQuit {
+		t.Fatalf("expected 1-7 view and q quit in ViewPrefixes restingHints, got: %+v", hints)
+	}
+
+	m.prefixRep = &model.PrefixReport{Source: "live", Prefixes: nil}
+	emptyPfx := m.View().Content
+	if !strings.Contains(emptyPfx, "No keys found (press R to rescan)") {
+		t.Fatalf("expected empty prefix scan hint, got:\n%s", emptyPfx)
+	}
+
+	// 6) 1:Triage empty hint when prefixRep == nil.
+	m.activeView = ViewTriage
+	m.doctorRep = &doctor.Report{Summary: doctor.Summary{Status: "ok", Nodes: 1}}
+	m.prefixRep = nil
+	triageEmpty := m.View().Content
+	if !strings.Contains(triageEmpty, "No active findings (press 2 to run prefix/TTL scan)") {
+		t.Fatalf("expected on-demand prefix scan hint in Triage, got:\n%s", triageEmpty)
+	}
+}

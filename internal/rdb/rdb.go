@@ -126,11 +126,11 @@ func parseStream(sr *streamReader, agg *aggregator) error {
 func handleOpcode(sr *streamReader, agg *aggregator, ps *parseState, op byte) error {
 	switch op {
 	case opAux:
-		k, err := sr.readString("AUX key")
+		k, err := sr.readKeyOrAuxString("AUX key")
 		if err != nil {
 			return err
 		}
-		v, err := sr.readString("AUX value")
+		v, err := sr.readKeyOrAuxString("AUX value")
 		if err != nil {
 			return err
 		}
@@ -209,7 +209,7 @@ func handleOpcode(sr *streamReader, agg *aggregator, ps *parseState, op byte) er
 }
 
 func handleKeyValue(sr *streamReader, agg *aggregator, ps *parseState, valueType byte) error {
-	key, err := sr.readString("key")
+	key, err := sr.readKeyOrAuxString("key")
 	if err != nil {
 		return err
 	}

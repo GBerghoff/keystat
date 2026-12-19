@@ -93,6 +93,8 @@ type Model struct {
 	wbLoading            bool
 	wbJSONView           bool
 	wbInput              LineEditor
+	wbSavedCMD           string
+	wbSavedInspect       string
 	wbLastHeader         string
 	wbLastErr            string
 	wbLastRESP           *resp.Value
@@ -113,10 +115,7 @@ type Model struct {
 
 // NewModel constructs the root keystat TUI Model connected to c.
 func NewModel(c *client.Client, styles ui.Styles, opts Options) Model {
-	readOnly := true
-	if c != nil && c.Target() != nil && c.Target().AllowWrite {
-		readOnly = false
-	}
+	readOnly := c == nil || c.Target() == nil || !c.Target().AllowWrite
 	profName := strings.TrimSpace(opts.ProfileName)
 	if profName == "" && c != nil && c.Target() != nil {
 		profName = c.Target().ProfileName
@@ -174,6 +173,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.width = max(1, msg.Width)
 		m.height = max(1, msg.Height)
 		m.syncTableSelection(m.activeView)
+		m.wbScroll = min(max(0, m.wbScroll), m.wbMaxScroll())
+		m.inspectorScroll = min(max(0, m.inspectorScroll), m.inspectorMaxScroll())
+		m.helpScroll = min(max(0, m.helpScroll), m.helpMaxScroll())
 		return m, nil
 
 	case tea.BackgroundColorMsg:
@@ -490,10 +492,12 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		if ks == "z" {
 			m.inspectorZoom = !m.inspectorZoom
 			m.syncTableSelection(m.activeView)
+			m.inspectorScroll = min(max(0, m.inspectorScroll), m.inspectorMaxScroll())
 			return m, nil
 		}
 		if ks == "w" {
 			m.wrapLines = !m.wrapLines
+			m.inspectorScroll = min(max(0, m.inspectorScroll), m.inspectorMaxScroll())
 			return m, nil
 		}
 		if m.inspectorFocused {
@@ -507,25 +511,72 @@ func (m Model) handleNormalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 func (m Model) handleFocusedInspectorKey(msg tea.KeyPressMsg) Model {
 	ks := msg.String()
 	k := msg.Key()
-	page := max(1, m.height/2-2)
+	_, contentH := m.inspectorContentDimensions()
+	page := max(1, contentH-1)
+	maxScroll := m.inspectorMaxScroll()
 
 	switch {
 	case ks == "j", k.Code == tea.KeyDown:
-		m.inspectorScroll++
+		m.inspectorScroll = min(maxScroll, m.inspectorScroll+1)
 	case ks == "k", k.Code == tea.KeyUp:
 		m.inspectorScroll = max(0, m.inspectorScroll-1)
-	case k.Code == tea.KeyPgDown, ks == "ctrl+d":
-		m.inspectorScroll += page
-	case k.Code == tea.KeyPgUp, ks == "ctrl+u":
+	case k.Code == tea.KeyPgDown, ks == "ctrl+d", ks == "]":
+		m.inspectorScroll = min(maxScroll, m.inspectorScroll+page)
+	case k.Code == tea.KeyPgUp, ks == "ctrl+u", ks == "[":
 		m.inspectorScroll = max(0, m.inspectorScroll-page)
 	case ks == "g":
 		m.inspectorScroll = 0
 	case ks == "G":
-		m.inspectorScroll = len(m.inspectorLines)
+		m.inspectorScroll = maxScroll
 	case k.Code == tea.KeySpace:
 		m.closeInspector()
 	}
 	return m
+}
+
+func (m Model) handleWorkbenchNavKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	ks := msg.String()
+	k := msg.Key()
+	page := max(1, m.wbVisibleHeight()-1)
+	maxScroll := m.wbMaxScroll()
+
+	switch {
+	case ks == "i", k.Code == tea.KeyEnter:
+		m.wbEditing = true
+		return m, nil
+	case ks == "ctrl+r":
+		return m.submitWorkbenchInput()
+	case ks == "m":
+		if m.wbMode == WorkbenchCMD {
+			m.setWorkbenchMode(WorkbenchInspect)
+		} else {
+			m.setWorkbenchMode(WorkbenchCMD)
+		}
+		m.setTimedStatus("Workbench mode: "+m.wbMode.String(), 3*time.Second)
+		return m, nil
+	case ks == "J":
+		m.wbJSONView = !m.wbJSONView
+		m.restyleWorkbenchForTheme()
+		m.wbScroll = min(max(0, m.wbScroll), m.wbMaxScroll())
+		return m, nil
+	case ks == "w":
+		m.wrapLines = !m.wrapLines
+		m.wbScroll = min(max(0, m.wbScroll), m.wbMaxScroll())
+		return m, nil
+	case ks == "j", k.Code == tea.KeyDown:
+		m.wbScroll = min(maxScroll, m.wbScroll+1)
+	case ks == "k", k.Code == tea.KeyUp:
+		m.wbScroll = max(0, m.wbScroll-1)
+	case k.Code == tea.KeyPgDown, ks == "ctrl+d", ks == "]":
+		m.wbScroll = min(maxScroll, m.wbScroll+page)
+	case k.Code == tea.KeyPgUp, ks == "ctrl+u", ks == "[":
+		m.wbScroll = max(0, m.wbScroll-page)
+	case ks == "g":
+		m.wbScroll = 0
+	case ks == "G":
+		m.wbScroll = maxScroll
+	}
+	return m, nil
 }
 
 func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
@@ -533,42 +584,7 @@ func (m Model) handleViewKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	k := msg.Key()
 
 	if m.activeView == ViewWorkbench {
-		page := max(1, m.height-7)
-		switch {
-		case ks == "i", k.Code == tea.KeyEnter:
-			m.wbEditing = true
-			return m, nil
-		case ks == "ctrl+r":
-			return m.submitWorkbenchInput()
-		case ks == "m":
-			if m.wbMode == WorkbenchCMD {
-				m.wbMode = WorkbenchInspect
-			} else {
-				m.wbMode = WorkbenchCMD
-			}
-			m.setTimedStatus("Workbench mode: "+m.wbMode.String(), 3*time.Second)
-			return m, nil
-		case ks == "J":
-			m.wbJSONView = !m.wbJSONView
-			m.restyleWorkbenchForTheme()
-			return m, nil
-		case ks == "w":
-			m.wrapLines = !m.wrapLines
-			return m, nil
-		case ks == "j", k.Code == tea.KeyDown:
-			m.wbScroll++
-		case ks == "k", k.Code == tea.KeyUp:
-			m.wbScroll = max(0, m.wbScroll-1)
-		case k.Code == tea.KeyPgDown, ks == "ctrl+d":
-			m.wbScroll += page
-		case k.Code == tea.KeyPgUp, ks == "ctrl+u":
-			m.wbScroll = max(0, m.wbScroll-page)
-		case ks == "g":
-			m.wbScroll = 0
-		case ks == "G":
-			m.wbScroll = len(m.wbOutputLines)
-		}
-		return m, nil
+		return m.handleWorkbenchNavKey(msg)
 	}
 
 	page := max(1, m.visibleTableRows(m.activeView)-1)
@@ -780,7 +796,7 @@ func (m Model) jumpPrefixToWorkbench() (tea.Model, tea.Cmd) {
 	m.navStack = append(m.navStack, crumb)
 	m.activeView = ViewWorkbench
 	m.closeInspector()
-	m.wbMode = WorkbenchCMD
+	m.setWorkbenchMode(WorkbenchCMD)
 	m.wbEditing = false
 	m.wbInput.SetText(fmt.Sprintf("SCAN 0 MATCH %s COUNT 20", matchPat))
 	m.setTimedStatus("Loaded SCAN command in Workbench (press Ctrl+R or i/Enter to run)", 4*time.Second)
@@ -817,9 +833,14 @@ func (m Model) prefixScanSortBy() string {
 	}
 }
 
+func (m Model) helpMaxScroll() int {
+	bodyH := max(1, m.height-3)
+	return max(0, len(m.helpLines())-bodyH)
+}
+
 func (m Model) visibleTableRows(v ViewID) int {
 	bodyH := max(1, m.height-3)
-	if m.inspectorOpen && !m.inspectorZoom && m.width < 110 {
+	if m.inspectorOpen && !m.inspectorZoom && m.width < splitSideBySideMinWidth {
 		botH := max(4, (bodyH*45)/100)
 		bodyH = max(2, bodyH-botH)
 	}

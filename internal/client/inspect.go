@@ -34,7 +34,7 @@ func (c *Client) InspectKey(ctx context.Context, key string, count int) (*KeyIns
 	keyType := strings.TrimSpace(typeVal.AsString())
 	out := &KeyInspection{
 		Key:    redact.SanitizeInline(key),
-		Type:   keyType,
+		Type:   redact.SanitizeInline(keyType),
 		PTTLMs: -2,
 	}
 	if keyType == "" || keyType == "none" {

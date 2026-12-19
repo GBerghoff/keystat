@@ -40,7 +40,7 @@ func (b *rdbBuilder) writeLen(n uint64) {
 	case n < 1<<6:
 		b.buf.WriteByte(byte(n))
 	case n < 1<<14:
-		b.buf.WriteByte(byte(len14Bit | (n >> 8)))
+		b.buf.WriteByte(len14Bit | byte((n>>8)&0x3F))
 		b.buf.WriteByte(byte(n & 0xFF))
 	case n <= math.MaxUint32:
 		b.buf.WriteByte(len32Bit)
@@ -76,21 +76,27 @@ func (b *rdbBuilder) writeString(s string) {
 
 func (b *rdbBuilder) writeInt8String(v int8) {
 	b.buf.WriteByte(lenEncVal | encInt8)
-	b.buf.WriteByte(byte(v))
+	_ = binary.Write(&b.buf, binary.LittleEndian, v)
 }
 
 func (b *rdbBuilder) writeInt16String(v int16) {
 	b.buf.WriteByte(lenEncVal | encInt16)
-	var tmp [2]byte
-	binary.LittleEndian.PutUint16(tmp[:], uint16(v))
-	b.buf.Write(tmp[:])
+	_ = binary.Write(&b.buf, binary.LittleEndian, v)
 }
 
 func (b *rdbBuilder) writeInt32String(v int32) {
 	b.buf.WriteByte(lenEncVal | encInt32)
-	var tmp [4]byte
-	binary.LittleEndian.PutUint32(tmp[:], uint32(v))
-	b.buf.Write(tmp[:])
+	_ = binary.Write(&b.buf, binary.LittleEndian, v)
+}
+
+func unixSecUint32(t *testing.T, ts time.Time) uint32 {
+	t.Helper()
+	sec := ts.Unix()
+	if sec >= 0 && sec <= math.MaxUint32 {
+		return uint32(sec)
+	}
+	t.Fatalf("unix timestamp %d out of uint32 range", sec)
+	return 0
 }
 
 func (b *rdbBuilder) writeLZFString(compressed []byte, uncompressedLen uint64) {
@@ -206,7 +212,10 @@ func compressLZFSimple(data []byte) []byte {
 			i++
 		}
 		lit := data[litStart:i]
-		out = append(out, byte(len(lit)-1))
+		litHdr := len(lit) - 1
+		if litHdr >= 0 && litHdr <= 0x1F {
+			out = append(out, byte(litHdr))
+		}
 		out = append(out, lit...)
 	}
 	return out
@@ -282,7 +291,7 @@ func TestEngineDetectionAndOpcodes(t *testing.T) {
 	b.writeIdle(300)
 	b.writeKVString("sess:1001", "payload-a")
 
-	b.writeExpireSec(uint32(now.Add(600 * time.Second).Unix()))
+	b.writeExpireSec(unixSecUint32(t, now.Add(600*time.Second)))
 	b.writeIdle(900)
 	b.writeKVString("sess:1002", "payload-b")
 	b.writeEOF()
@@ -589,7 +598,11 @@ func TestLengthAndStringEncodingsAndLZF(t *testing.T) {
 	// 14-bit length key + >64KB value to exercise multi-chunk readBoundedBytes & discardN.
 	longKey := "big:" + strings.Repeat("k", 70*1024)
 	b.writeByte(typeString)
-	b.writeLen32(uint32(len(longKey)))
+	if n := len(longKey); n >= 0 && n <= math.MaxInt32 {
+		b.writeLen32(uint32(n))
+	} else {
+		t.Fatalf("longKey too large: %d", n)
+	}
 	b.buf.WriteString(longKey)
 	b.writeLen64(uint64(80 * 1024))
 	b.buf.Write(make([]byte, 80*1024))
@@ -676,7 +689,7 @@ func TestExpiredKeysFilteringSortingAndPIISafety(t *testing.T) {
 	// Expired keys (ms and sec)
 	b.writeExpireMS(uint64(now.Add(-5 * time.Second).UnixMilli()))
 	b.writeKVString("expired:1", "gone")
-	b.writeExpireSec(uint32(now.Unix())) // exact boundary <= nowMs is expired
+	b.writeExpireSec(unixSecUint32(t, now)) // exact boundary <= nowMs is expired
 	b.writeKVString("expired:2", "gone")
 
 	// Active keys with PII/JWT/UUID/high-entropy/API key tokens
@@ -1045,7 +1058,7 @@ func TestEveryPrefixTruncationReturnsBadRequest(t *testing.T) {
 	b.writeSlotInfo(1, 10, 2)
 	b.writeFreq(5)
 	b.writeIdle(math.MaxUint64) // tests clamping to math.MaxInt64
-	b.writeExpireSec(uint32(now.Add(100 * time.Second).Unix()))
+	b.writeExpireSec(unixSecUint32(t, now.Add(100*time.Second)))
 	b.writeKVString("s:raw", "v")
 	b.writeExpireMS(uint64(now.Add(100 * time.Second).UnixMilli()))
 	b.writeByte(typeString)
@@ -1236,5 +1249,56 @@ func TestExtraEdgeCasesAndTieBreakers(t *testing.T) {
 	// nearestRank empty slice.
 	if nearestRank(nil, 0.5) != 0 {
 		t.Fatalf("expected 0 for empty nearestRank")
+	}
+}
+
+func TestRDBKeyCapAndExampleKeyTruncation(t *testing.T) {
+	// Raw key > maxRDBKeyBytes (1 MiB) rejected without allocating.
+	bRaw := newRDBBuilder("0011")
+	bRaw.writeByte(typeString)
+	bRaw.writeLen32(maxRDBKeyBytes + 1)
+	if _, err := Analyze(bytes.NewReader(bRaw.bytes()), "bigrawkey.rdb", Options{DB: -1}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for >1MiB raw key, got %v", err)
+	}
+
+	// LZF key > maxRDBKeyBytes (e.g. 2 MiB) rejected even though < maxLZFUncompressed (128 MiB).
+	bLZF := newRDBBuilder("0011")
+	bLZF.writeByte(typeString)
+	bLZF.writeByte(lenEncVal | encLZF)
+	bLZF.writeLen(2)
+	bLZF.writeLen(2 << 20)
+	bLZF.buf.Write([]byte{0, 'a'})
+	if _, err := Analyze(bytes.NewReader(bLZF.bytes()), "biglzfkey.rdb", Options{DB: -1}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for 2MiB LZF key, got %v", err)
+	}
+
+	// AUX string > maxRDBKeyBytes rejected.
+	bAux := newRDBBuilder("0011")
+	bAux.writeByte(opAux)
+	bAux.writeString("redis-ver")
+	bAux.writeLen32(maxRDBKeyBytes + 1)
+	if _, err := Analyze(bytes.NewReader(bAux.bytes()), "bigaux.rdb", Options{DB: -1}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for >1MiB AUX value, got %v", err)
+	}
+
+	// ExampleKey capped at 512 bytes on valid UTF-8 boundary.
+	longKey := "longprefix:" + strings.Repeat("k", 2000)
+	bLong := newRDBBuilder("0011")
+	bLong.writeSelectDB(0)
+	bLong.writeKVString(longKey, "v")
+	bLong.writeEOF()
+	rep, err := Analyze(bytes.NewReader(bLong.bytes()), "longkey.rdb", Options{DB: -1})
+	if err != nil {
+		t.Fatalf("Analyze long key error: %v", err)
+	}
+	if len(rep.Prefixes) != 1 || len(rep.Prefixes[0].ExampleKey) > maxExampleKeyBytes {
+		t.Fatalf("ExampleKey length = %d, want <= %d", len(rep.Prefixes[0].ExampleKey), maxExampleKeyBytes)
+	}
+
+	// Multi-byte UTF-8 boundary truncation check.
+	utf8Key := strings.Repeat("é", 300) // 600 bytes
+	trunc := truncateExampleKey(utf8Key)
+	if len(trunc) > maxExampleKeyBytes || len(trunc)%2 != 0 {
+		t.Fatalf("truncateExampleKey split multi-byte rune: len=%d", len(trunc))
 	}
 }

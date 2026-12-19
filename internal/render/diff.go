@@ -51,7 +51,7 @@ func DiffShort(rep *diff.Report, st ui.Styles) string {
 	leftLbl := diffEndpointLabel(rep.Left, "left")
 	rightLbl := diffEndpointLabel(rep.Right, "right")
 
-	identStr := "false"
+	var identStr string
 	if rep.Identical {
 		identStr = st.Pass.Render("true")
 	} else if rep.Summary.Breaking > 0 {

@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	maxIdlePerNode  = 4
-	maxRedirectHops = 5
-	defaultTimeout  = 5 * time.Second
+	maxIdlePerNode   = 4
+	maxRedirectHops  = 5
+	maxTopologyNodes = 512
+	defaultTimeout   = 5 * time.Second
 )
 
 type pooledConn struct {
@@ -169,6 +170,9 @@ func (c *Client) Do(ctx context.Context, args ...string) (resp.Value, error) {
 		if !ok {
 			return resp.Value{}, mapRESPError(val)
 		}
+		if err := c.validatePeerAddr(nextAddr); err != nil {
+			return resp.Value{}, err
+		}
 		addr = nextAddr
 		asking = redirKind == "ASK"
 	}
@@ -206,6 +210,7 @@ func (c *Client) PipelineOnAddr(ctx context.Context, addr string, readOnlyReplic
 	if err != nil {
 		return nil, err
 	}
+	mutating := hasConnStateMutating(cmds)
 	vals, err := c.runPipelineOnConn(ctx, pc, readOnlyReplica, cmds)
 	if err != nil {
 		pc.close()
@@ -219,12 +224,20 @@ func (c *Client) PipelineOnAddr(ctx context.Context, addr string, readOnlyReplic
 				pc2.close()
 				return nil, err
 			}
-			c.releaseConn(addr, pc2)
+			if mutating {
+				pc2.close()
+			} else {
+				c.releaseConn(addr, pc2)
+			}
 			return vals, nil
 		}
 		return nil, err
 	}
-	c.releaseConn(addr, pc)
+	if mutating {
+		pc.close()
+	} else {
+		c.releaseConn(addr, pc)
+	}
 	return vals, nil
 }
 
@@ -261,6 +274,7 @@ func (c *Client) execSingle(ctx context.Context, addr string, readOnlyReplica, a
 	if err != nil {
 		return resp.Value{}, err
 	}
+	mutating := isConnStateMutating(args)
 	val, err := c.runSingleOnConn(ctx, pc, readOnlyReplica, asking, args...)
 	if err != nil {
 		pc.close()
@@ -274,13 +288,44 @@ func (c *Client) execSingle(ctx context.Context, addr string, readOnlyReplica, a
 				pc2.close()
 				return resp.Value{}, err
 			}
-			c.releaseConn(addr, pc2)
+			if mutating {
+				pc2.close()
+			} else {
+				c.releaseConn(addr, pc2)
+			}
 			return val, nil
 		}
 		return resp.Value{}, err
 	}
-	c.releaseConn(addr, pc)
+	if mutating {
+		pc.close()
+	} else {
+		c.releaseConn(addr, pc)
+	}
 	return val, nil
+}
+
+func isConnStateMutating(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch strings.ToUpper(strings.TrimSpace(args[0])) {
+	case "SELECT", "MULTI", "EXEC", "DISCARD", "AUTH", "HELLO",
+		"QUIT", "READONLY", "READWRITE", "CLIENT", "RESET",
+		"SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasConnStateMutating(cmds [][]string) bool {
+	for _, cmd := range cmds {
+		if isConnStateMutating(cmd) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) runSingleOnConn(ctx context.Context, pc *pooledConn, readOnlyReplica, asking bool, args ...string) (resp.Value, error) {
@@ -382,7 +427,40 @@ func (c *Client) discoverSentinelMaster(ctx context.Context, sentinelAddr, maste
 	if !ok || len(parts) < 2 || parts[0] == "" || parts[1] == "" {
 		return "", exitcode.New(exitcode.Connection, fmt.Sprintf("unexpected sentinel response for master %q", redact.SanitizeInline(masterName)), nil)
 	}
-	return net.JoinHostPort(parts[0], parts[1]), nil
+	masterAddr := net.JoinHostPort(parts[0], parts[1])
+	if err := c.validatePeerAddr(masterAddr); err != nil {
+		return "", err
+	}
+	return masterAddr, nil
+}
+
+func (c *Client) validatePeerAddr(addr string) error {
+	if c.target.Network == "unix" {
+		return exitcode.New(exitcode.Connection, "refusing peer redirect from unix socket target", nil)
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(host) == "" {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("invalid peer address %q", redact.SanitizeInline(addr)), nil)
+	}
+	port, pErr := strconv.Atoi(portStr)
+	if pErr != nil || port < 1 || port > 65535 {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("invalid peer port in %q", redact.SanitizeInline(addr)), nil)
+	}
+	hostNoZone, _, _ := strings.Cut(host, "%")
+	if ip := net.ParseIP(hostNoZone); ip != nil && ip.IsLinkLocalUnicast() && !isLinkLocalAddr(c.target.Addr) {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to link-local address %q", redact.SanitizeInline(addr)), nil)
+	}
+	return nil
+}
+
+func isLinkLocalAddr(addr string) bool {
+	h, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	hNoZone, _, _ := strings.Cut(h, "%")
+	ip := net.ParseIP(hNoZone)
+	return ip != nil && ip.IsLinkLocalUnicast()
 }
 
 func (c *Client) dialSentinelConn(ctx context.Context, addr string) (*pooledConn, error) {
@@ -475,6 +553,17 @@ func (c *Client) dialConn(ctx context.Context, addr string) (*pooledConn, error)
 }
 
 func (c *Client) dialTransport(ctx context.Context, addr string) (*pooledConn, error) {
+	var tlsServerName string
+	if c.tlsCfg != nil && c.tlsCfg.ServerName == "" {
+		if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+			if net.ParseIP(h) != nil {
+				tlsServerName = h
+			} else if !c.tlsCfg.InsecureSkipVerify {
+				return nil, exitcode.New(exitcode.Connection, "refusing TLS redirect from IP target to unpinned hostname without --sni", nil)
+			}
+		}
+	}
+
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -490,10 +579,8 @@ func (c *Client) dialTransport(ctx context.Context, addr string) (*pooledConn, e
 
 	if c.tlsCfg != nil {
 		cfg := c.tlsCfg.Clone()
-		if cfg.ServerName == "" {
-			if h, _, splitErr := net.SplitHostPort(addr); splitErr == nil && net.ParseIP(h) == nil {
-				cfg.ServerName = h
-			}
+		if cfg.ServerName == "" && tlsServerName != "" {
+			cfg.ServerName = tlsServerName
 		}
 		tlsConn := tls.Client(conn, cfg)
 		if err := tlsConn.HandshakeContext(dialCtx); err != nil {
@@ -605,11 +692,25 @@ func mapRESPError(val resp.Value) error {
 	}
 }
 
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (r *redactedError) Error() string { return r.msg }
+func (r *redactedError) Unwrap() error { return r.err }
+
 func mapNetError(op string, err error) error {
 	var ce *exitcode.CodedError
 	if errors.As(err, &ce) {
 		return err
 	}
-	msg := redact.RedactString(fmt.Sprintf("%s: %v", op, err))
-	return exitcode.New(exitcode.Connection, msg, err)
+	cleanOp := redact.RedactString(op)
+	if err == nil {
+		return exitcode.New(exitcode.Connection, cleanOp, nil)
+	}
+	return exitcode.New(exitcode.Connection, cleanOp, &redactedError{
+		msg: redact.RedactString(err.Error()),
+		err: err,
+	})
 }

@@ -128,11 +128,11 @@ var helpSections = []helpSection{
 	{
 		Title: "SPLIT INSPECTOR & YANK",
 		Rows: []helpRow{
-			{"Space", "Toggle synchronized Split Inspector (right split >=110 cols, bottom split <110 cols)"},
+			{"Space", "Toggle synchronized Split Inspector (right split >=126 cols, bottom split <126 cols)"},
 			{"Tab", "Switch keyboard focus between primary table and open Split Inspector"},
 			{"z", "Toggle full-body zoom on open Split Inspector"},
 			{"w", "Toggle line wrapping in open Split Inspector or Workbench output"},
-			{"y", "Open Yank menu (1: key/addr/pattern, 2: redacted JSON, 3: redacted valkey-cli/redis-cli cmd)"},
+			{"y", "Open Yank menu (1: item, 2: redacted JSON, 3: redacted CLI cmd, 4: Workbench output)"},
 		},
 	},
 	{

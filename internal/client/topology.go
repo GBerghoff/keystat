@@ -24,6 +24,9 @@ func (c *Client) DiscoverTopology(ctx context.Context) (*Topology, error) {
 	}
 
 	primarySnap := c.probeNode(ctx, primaryAddr, false)
+	if primarySnap.rawErr != nil {
+		return nil, primarySnap.rawErr
+	}
 	if primarySnap.Err != "" {
 		return nil, exitcode.New(exitcode.Connection, primarySnap.Err, nil)
 	}
@@ -49,9 +52,23 @@ func (c *Client) discoverStandaloneTopology(ctx context.Context, primaryAddr str
 		primarySnap.LinkState = "connected"
 	}
 
-	nodes := []NodeSnapshot{primarySnap}
-	for _, rep := range parseAttachedReplicas(primarySnap.Info.Raw) {
-		snap := c.probeNode(ctx, rep.addr, true)
+	replicas := parseAttachedReplicas(primarySnap.Info.Raw)
+	if len(replicas) > maxTopologyNodes-1 {
+		replicas = replicas[:maxTopologyNodes-1]
+	}
+	nodes := make([]NodeSnapshot, 0, 1+len(replicas))
+	nodes = append(nodes, primarySnap)
+	for _, rep := range replicas {
+		var snap NodeSnapshot
+		if rep.addr != primaryAddr {
+			if err := c.validatePeerAddr(rep.addr); err != nil {
+				snap = NodeSnapshot{Addr: rep.addr, Err: err.Error(), rawErr: err}
+			} else {
+				snap = c.probeNode(ctx, rep.addr, true)
+			}
+		} else {
+			snap = c.probeNode(ctx, rep.addr, true)
+		}
 		snap.Role = "replica"
 		snap.ShardIndex = 0
 		if snap.LinkState == "" {
@@ -112,6 +129,10 @@ func (c *Client) discoverClusterTopology(ctx context.Context, primaryAddr string
 		topo.KnownNodes = len(nodes)
 	}
 
+	if len(nodes) > maxTopologyNodes {
+		nodes = nodes[:maxTopologyNodes]
+	}
+
 	for i := range nodes {
 		if nodes[i].Addr == primaryAddr {
 			nodes[i].PingRTTMillis = primarySnap.PingRTTMillis
@@ -119,11 +140,17 @@ func (c *Client) discoverClusterTopology(ctx context.Context, primaryAddr string
 			nodes[i].TotalKeys = primarySnap.TotalKeys
 			continue
 		}
+		if err := c.validatePeerAddr(nodes[i].Addr); err != nil {
+			nodes[i].Err = err.Error()
+			nodes[i].rawErr = err
+			continue
+		}
 		probed := c.probeNode(ctx, nodes[i].Addr, nodes[i].Role == "replica")
 		nodes[i].PingRTTMillis = probed.PingRTTMillis
 		nodes[i].Info = probed.Info
 		nodes[i].TotalKeys = probed.TotalKeys
 		nodes[i].Err = probed.Err
+		nodes[i].rawErr = probed.rawErr
 	}
 
 	sortNodes(nodes)
@@ -137,6 +164,7 @@ func (c *Client) probeNode(ctx context.Context, addr string, readOnlyReplica boo
 	start := time.Now()
 	if _, err := c.DoOnAddr(ctx, addr, readOnlyReplica, "PING"); err != nil {
 		snap.Err = err.Error()
+		snap.rawErr = err
 		return snap
 	}
 	snap.PingRTTMillis = float64(time.Since(start).Microseconds()) / 1000.0
@@ -144,6 +172,7 @@ func (c *Client) probeNode(ctx context.Context, addr string, readOnlyReplica boo
 	infoVal, err := c.DoOnAddr(ctx, addr, readOnlyReplica, "INFO")
 	if err != nil {
 		snap.Err = err.Error()
+		snap.rawErr = err
 		return snap
 	}
 	snap.Info = ParseInfo(infoVal.AsString())

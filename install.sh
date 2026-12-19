@@ -85,7 +85,7 @@ json_extract() {
                 } else {
                     last_str = tok
                 }
-            } else if (match(s, /^[^"{}:,\[\]]+/)) {
+            } else if (match(s, /^[^]"{}:,[]+/)) {
                 s = substr(s, RLENGTH + 1)
             } else {
                 ch = substr(s, 1, 1)

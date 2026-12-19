@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode/utf8"
 )
@@ -16,12 +17,15 @@ import (
 const RedactedPlaceholder = "[REDACTED]"
 
 var (
-	reURLInText = regexp.MustCompile(`(?i)\b(?:valkeys?|rediss?|https?)://[^\s"'<>]+`)
-	reJWT       = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	rePEMBlock  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reAPIKey    = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|AKIA[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,})\b`)
-	reAuthHdr   = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|ApiKey|AWS4-HMAC-SHA256)\s+)([^\s,"']+)`)
-	reWebhook   = regexp.MustCompile(`(?i)(https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/)[^\s"'<>]+`)
+	reURLInText    = regexp.MustCompile(`(?i)\b(?:valkeys?|rediss?|https?|postgresql|postgres|mysql|mongodb\+srv|mongodb|amqps?|ftps?|sftp|ldaps?|wss?)://[^\s"'<>]+`)
+	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
+	rePEMBlock     = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	rePEMTruncated = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*$`)
+	reAPIKey       = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|(?:AKIA|ASIA)[0-9A-Z]{16}|xox[baprs]-[A-Za-z0-9-]{16,})\b`)
+	reSigV4Sig     = regexp.MustCompile(`(?i)\b(X-Amz-Signature=)[0-9a-fA-F]+`)
+	reSigV4Cred    = regexp.MustCompile(`(?i)\b(X-Amz-(?:Security-Token|Credential)=)[^&\s"'<>]+`)
+	reAuthHdr      = regexp.MustCompile(`(?i)\b(Authorization\s*:\s*(?:Bearer|Basic|ApiKey|AWS4-HMAC-SHA256)\s+)([^\s,"']+)`)
+	reWebhook      = regexp.MustCompile(`(?i)(https?://(?:hooks\.slack\.com/services|discord(?:app)?\.com/api/webhooks)/)[^\s"'<>]+`)
 
 	reUUID    = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	reISODate = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)?$`)
@@ -183,8 +187,14 @@ func RedactURL(raw string) string {
 		if qErr != nil {
 			queryPart = "?" + RedactedPlaceholder
 		} else {
-			var pairs []string
-			for k, vs := range vals {
+			keys := make([]string, 0, len(vals))
+			for k := range vals {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			pairs := make([]string, 0, len(vals))
+			for _, k := range keys {
+				vs := vals[k]
 				if sensitiveQueryKeys[strings.ToLower(k)] {
 					pairs = append(pairs, url.QueryEscape(k)+"="+RedactedPlaceholder)
 				} else {
@@ -212,23 +222,68 @@ func RedactURL(raw string) string {
 }
 
 func sanitizeFallbackURL(s string) string {
-	if idx := strings.Index(s, "://"); idx > 0 {
-		rest := s[idx+3:]
-		if at := strings.IndexByte(rest, '@'); at >= 0 {
-			return SanitizeInline(s[:idx+3] + RedactedPlaceholder + rest[at:])
+	out := s
+	if idx := strings.Index(out, "://"); idx > 0 {
+		prefix := out[:idx+3]
+		rest := out[idx+3:]
+		authEnd := strings.IndexAny(rest, "/?#")
+		authority := rest
+		suffix := ""
+		if authEnd >= 0 {
+			authority = rest[:authEnd]
+			suffix = rest[authEnd:]
 		}
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			authority = RedactedPlaceholder + authority[at:]
+		}
+		out = prefix + authority + suffix
 	}
-	return SanitizeInline(s)
+	out = scrubFallbackQuery(out)
+	return SanitizeInline(out)
 }
 
-// RedactString scrubs URLs with credentials, JWTs, PEM private keys, API tokens, and webhook paths.
+func scrubFallbackQuery(s string) string {
+	qIdx := strings.IndexByte(s, '?')
+	if qIdx < 0 {
+		return s
+	}
+	base := s[:qIdx+1]
+	rest := s[qIdx+1:]
+	frag := ""
+	if hIdx := strings.IndexByte(rest, '#'); hIdx >= 0 {
+		if hIdx+1 < len(rest) {
+			frag = "#" + RedactedPlaceholder
+		}
+		rest = rest[:hIdx]
+	}
+	parts := strings.Split(rest, "&")
+	for i, part := range parts {
+		k, _, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
+		}
+		decodedKey := k
+		if u, err := url.QueryUnescape(k); err == nil {
+			decodedKey = u
+		}
+		if sensitiveQueryKeys[strings.ToLower(strings.TrimSpace(decodedKey))] {
+			parts[i] = k + "=" + RedactedPlaceholder
+		}
+	}
+	return base + strings.Join(parts, "&") + frag
+}
+
+// RedactString scrubs URLs with credentials, JWTs, PEM private keys, API tokens, SigV4 params, and webhook paths.
 func RedactString(s string) string {
 	if s == "" {
 		return ""
 	}
 	out := rePEMBlock.ReplaceAllString(s, RedactedPlaceholder)
+	out = rePEMTruncated.ReplaceAllString(out, RedactedPlaceholder)
 	out = reWebhook.ReplaceAllString(out, "${1}"+RedactedPlaceholder)
 	out = reURLInText.ReplaceAllStringFunc(out, RedactURL)
+	out = reSigV4Sig.ReplaceAllString(out, "${1}"+RedactedPlaceholder)
+	out = reSigV4Cred.ReplaceAllString(out, "${1}"+RedactedPlaceholder)
 	out = reAuthHdr.ReplaceAllString(out, "${1}"+RedactedPlaceholder)
 	out = reJWT.ReplaceAllString(out, RedactedPlaceholder)
 	out = reAPIKey.ReplaceAllString(out, RedactedPlaceholder)
@@ -253,29 +308,55 @@ func RedactConfigValue(key, val string) string {
 	return SanitizeInline(val)
 }
 
-// RedactACLRule masks password tokens (>plaintext and #<sha256>) inside an ACL LIST rule line.
+// RedactACLRule masks password tokens (>plaintext, <plaintext, #<sha256>, and !<sha256>) inside an ACL LIST rule line.
 func RedactACLRule(rule string) string {
 	fields := strings.Fields(SanitizeInline(rule))
 	if len(fields) == 0 {
 		return ""
 	}
 	for i, f := range fields {
-		switch {
-		case strings.HasPrefix(f, ">") && len(f) > 1:
-			fields[i] = ">" + RedactedPlaceholder
-		case strings.HasPrefix(f, "<") && len(f) > 1:
-			fields[i] = "<" + RedactedPlaceholder
-		case strings.HasPrefix(f, "#") && len(f) > 1:
-			fields[i] = "#" + RedactedPlaceholder
+		if masked, ok := redactACLToken(f); ok {
+			fields[i] = masked
 		}
 	}
 	return strings.Join(fields, " ")
 }
 
+func redactACLToken(tok string) (string, bool) {
+	switch {
+	case strings.HasPrefix(tok, ">") && len(tok) > 1:
+		return ">" + RedactedPlaceholder, true
+	case strings.HasPrefix(tok, "<") && len(tok) > 1:
+		return "<" + RedactedPlaceholder, true
+	case strings.HasPrefix(tok, "#") && len(tok) > 1:
+		return "#" + RedactedPlaceholder, true
+	case isACLHashedPassRemove(tok):
+		return "!" + RedactedPlaceholder, true
+	default:
+		return tok, false
+	}
+}
+
+func isACLHashedPassRemove(tok string) bool {
+	if len(tok) != 65 || tok[0] != '!' {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		isDigit := c >= '0' && c <= '9'
+		isHexLower := c >= 'a' && c <= 'f'
+		isHexUpper := c >= 'A' && c <= 'F'
+		if !isDigit && !isHexLower && !isHexUpper {
+			return false
+		}
+	}
+	return true
+}
+
 // RedactCommandArgs masks passwords and tokens in RESP command argument vectors (e.g. SLOWLOG, history).
 func RedactCommandArgs(args []string) []string {
 	if len(args) == 0 {
-		return nil
+		return []string{}
 	}
 	out := make([]string, len(args))
 	for i, a := range args {
@@ -284,45 +365,88 @@ func RedactCommandArgs(args []string) []string {
 	cmd := strings.ToUpper(strings.TrimSpace(args[0]))
 	switch cmd {
 	case "AUTH":
-		for i := 1; i < len(out); i++ {
-			if i == 1 && len(out) >= 3 {
-				continue // preserve ACL username in `AUTH <user> <pass>`
-			}
-			out[i] = RedactedPlaceholder
-		}
+		redactAuthArgs(out)
 	case "HELLO":
-		for i := 1; i < len(out); i++ {
-			if strings.EqualFold(args[i], "AUTH") {
-				if i+2 < len(out) {
-					out[i+2] = RedactedPlaceholder
-				} else if i+1 < len(out) {
-					out[i+1] = RedactedPlaceholder
-				}
-			}
-		}
+		redactHelloArgs(args, out)
 	case "CONFIG":
-		if len(out) >= 4 && strings.EqualFold(args[1], "SET") && IsSensitiveConfigKey(args[2]) {
-			out[3] = RedactedPlaceholder
-		}
+		redactConfigSetArgs(args, out)
+	case "SENTINEL":
+		redactSentinelSetArgs(args, out)
 	case "ACL":
-		if len(out) >= 3 && strings.EqualFold(args[1], "SETUSER") {
-			for i := 3; i < len(out); i++ {
-				if strings.HasPrefix(out[i], ">") || strings.HasPrefix(out[i], "<") || strings.HasPrefix(out[i], "#") {
-					out[i] = out[i][:1] + RedactedPlaceholder
-				}
-			}
-		}
+		redactACLSetUserArgs(args, out)
 	case "MIGRATE":
-		for i := 1; i < len(out); i++ {
-			upper := strings.ToUpper(args[i])
-			if upper == "AUTH" && i+1 < len(out) {
-				out[i+1] = RedactedPlaceholder
-			} else if upper == "AUTH2" && i+2 < len(out) {
-				out[i+2] = RedactedPlaceholder
-			}
+		redactMigrateArgs(args, out)
+	case "RESTORE", "RESTORE-ASKING":
+		if len(out) >= 4 {
+			out[3] = RedactedPlaceholder
 		}
 	}
 	return out
+}
+
+func redactAuthArgs(out []string) {
+	for i := 1; i < len(out); i++ {
+		if i == 1 && len(out) >= 3 {
+			continue // preserve ACL username in `AUTH <user> <pass>`
+		}
+		out[i] = RedactedPlaceholder
+	}
+}
+
+func redactHelloArgs(args, out []string) {
+	for i := 1; i < len(out); i++ {
+		if strings.EqualFold(args[i], "AUTH") {
+			if i+2 < len(out) {
+				out[i+2] = RedactedPlaceholder
+			} else if i+1 < len(out) {
+				out[i+1] = RedactedPlaceholder
+			}
+		}
+	}
+}
+
+func redactConfigSetArgs(args, out []string) {
+	if len(out) < 4 || !strings.EqualFold(args[1], "SET") {
+		return
+	}
+	for i := 2; i+1 < len(out); i += 2 {
+		if IsSensitiveConfigKey(args[i]) {
+			out[i+1] = RedactedPlaceholder
+		}
+	}
+}
+
+func redactSentinelSetArgs(args, out []string) {
+	if len(out) < 5 || !strings.EqualFold(args[1], "SET") {
+		return
+	}
+	for i := 3; i+1 < len(out); i += 2 {
+		if IsSensitiveConfigKey(args[i]) {
+			out[i+1] = RedactedPlaceholder
+		}
+	}
+}
+
+func redactACLSetUserArgs(args, out []string) {
+	if len(out) < 3 || !strings.EqualFold(args[1], "SETUSER") {
+		return
+	}
+	for i := 3; i < len(out); i++ {
+		if masked, ok := redactACLToken(out[i]); ok {
+			out[i] = masked
+		}
+	}
+}
+
+func redactMigrateArgs(args, out []string) {
+	for i := 1; i < len(out); i++ {
+		upper := strings.ToUpper(args[i])
+		if upper == "AUTH" && i+1 < len(out) {
+			out[i+1] = RedactedPlaceholder
+		} else if upper == "AUTH2" && i+2 < len(out) {
+			out[i+2] = RedactedPlaceholder
+		}
+	}
 }
 
 // CollapseKeyPattern normalizes dynamic identifier segments in a Valkey/Redis key
@@ -399,6 +523,9 @@ func classifySegment(seg string) (string, bool) {
 	if reJWT.MatchString(seg) || strings.HasPrefix(seg, "eyJhbG") {
 		return "<jwt>", true
 	}
+	if reAPIKey.MatchString(seg) {
+		return "<token>", true
+	}
 	if looksLikeEmail(seg) {
 		return "<email>", true
 	}
@@ -468,7 +595,7 @@ func isAllHex(s string) bool {
 
 func isHighEntropyToken(s string) bool {
 	var hasUpper, hasLower, hasDigit bool
-	var freq [128]int
+	var freq [256]int
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if c >= 128 {

@@ -454,7 +454,7 @@ func ResolveWithLookup(cfg *File, ov Overrides, lookup func(string) (string, boo
 		timeout = 5 * time.Second
 	}
 
-	selectedName, prof, explicitProfile, err := selectProfile(cfg, ov.ProfileName, lookup)
+	selectedName, prof, cliExplicitProfile, err := selectProfile(cfg, ov.ProfileName, lookup)
 	if err != nil {
 		return nil, err
 	}
@@ -462,17 +462,8 @@ func ResolveWithLookup(cfg *File, ov Overrides, lookup func(string) (string, boo
 	envURL := firstEnv(lookup, "KEYSTAT_URL", "VALKEY_URL", "REDIS_URL")
 	cliEndpoint := buildCLIEndpoint(ov)
 
-	// Isolate implicit active_profile secrets & --insecure when CLI or env points to a different origin without -P.
-	if !explicitProfile && selectedName != "" {
-		overrideRaw := cliEndpoint
-		if overrideRaw == "" {
-			overrideRaw = envURL
-		}
-		if overrideRaw != "" && !sameOrigin(prof.URL, overrideRaw) {
-			selectedName = ""
-			prof = Profile{}
-		}
-	}
+	// Enforce cross-origin credential and --insecure isolation whenever endpoint or TLS mode diverges.
+	selectedName, prof = isolateCrossOriginProfile(selectedName, prof, cliExplicitProfile, cliEndpoint, envURL, ov)
 
 	rawURL := prof.URL
 	if envURL != "" {
@@ -545,16 +536,17 @@ func ResolveWithLookup(cfg *File, ov Overrides, lookup func(string) (string, boo
 	return res, nil
 }
 
-func selectProfile(cfg *File, cliProfile string, lookup func(string) (string, bool)) (string, Profile, bool, error) {
+func selectProfile(cfg *File, cliProfile string, lookup func(string) (string, bool)) (name string, p Profile, cliExplicit bool, err error) {
 	if cfg == nil {
 		cfg = &File{Profiles: map[string]Profile{}}
 	}
-	name := strings.TrimSpace(cliProfile)
-	explicit := name != ""
-	if !explicit {
+	name = strings.TrimSpace(cliProfile)
+	cliExplicit = name != ""
+	requested := cliExplicit
+	if !cliExplicit {
 		if envP := firstEnv(lookup, "KEYSTAT_PROFILE"); envP != "" {
 			name = envP
-			explicit = true
+			requested = true
 		}
 	}
 	if name == "" {
@@ -565,12 +557,12 @@ func selectProfile(cfg *File, cliProfile string, lookup func(string) (string, bo
 	}
 	p, ok := cfg.Profiles[name]
 	if !ok {
-		if explicit {
-			return "", Profile{}, true, exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", name), nil)
+		if requested {
+			return "", Profile{}, cliExplicit, exitcode.New(exitcode.BadRequest, fmt.Sprintf("profile %q not found", name), nil)
 		}
 		return "", Profile{}, false, nil
 	}
-	return name, p, explicit, nil
+	return name, p, cliExplicit, nil
 }
 
 func buildCLIEndpoint(ov Overrides) string {
@@ -591,13 +583,47 @@ func buildCLIEndpoint(ov Overrides) string {
 	return ""
 }
 
-func sameOrigin(aRaw, bRaw string) bool {
-	ea, errA := ParseEndpoint(aRaw)
-	eb, errB := ParseEndpoint(bRaw)
+func isolateCrossOriginProfile(selectedName string, prof Profile, cliExplicit bool, cliEndpoint, envURL string, ov Overrides) (string, Profile) {
+	if selectedName == "" {
+		return "", prof
+	}
+	overrideRaw := cliEndpoint
+	if overrideRaw == "" {
+		overrideRaw = envURL
+	}
+	crossOrigin := false
+	if overrideRaw != "" {
+		crossOrigin = !sameOrigin(prof, overrideRaw, ov)
+	} else if ov.HasTLS && !ov.TLS {
+		crossOrigin = !sameOrigin(prof, prof.URL, ov)
+	}
+	if !crossOrigin {
+		return selectedName, prof
+	}
+	if !cliExplicit {
+		return "", Profile{}
+	}
+	prof.Password = ""
+	prof.PasswordEnv = ""
+	prof.Insecure = false
+	prof.Cert = ""
+	prof.Key = ""
+	prof.AWSIAM = false
+	return selectedName, prof
+}
+
+func sameOrigin(prof Profile, overrideRaw string, ov Overrides) bool {
+	ea, errA := ParseEndpoint(prof.URL)
+	eb, errB := ParseEndpoint(overrideRaw)
 	if errA != nil || errB != nil {
 		return false
 	}
-	return ea.Network == eb.Network && strings.EqualFold(ea.Addr, eb.Addr) && ea.TLS == eb.TLS
+	profTLS := ea.TLS || prof.TLS
+	ovEffectiveTLS := eb.TLS
+	if ov.HasTLS {
+		ovEffectiveTLS = ov.TLS
+	}
+	return ea.Network == eb.Network && strings.EqualFold(ea.Addr, eb.Addr) && profTLS == ovEffectiveTLS
 }
 
 func applyEnvLayer(res *ResolvedTarget, lookup func(string) (string, bool)) {

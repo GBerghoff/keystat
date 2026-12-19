@@ -136,6 +136,35 @@ func (m *Model) restyleInspectorForTheme() {
 	_ = m.syncInspectorForSelection(false)
 }
 
+const splitSideBySideMinWidth = 126
+
+func (m Model) inspectorContentDimensions() (paneW, contentH int) {
+	w := max(1, m.width)
+	bodyH := max(1, m.height-3)
+	if m.inspectorZoom || bodyH < 6 {
+		return w, max(1, bodyH-1)
+	}
+	if w >= splitSideBySideMinWidth {
+		rightW := max(32, (w*44)/100)
+		leftW := max(24, w-rightW-1)
+		rightW = max(1, w-leftW-1)
+		return rightW, max(1, bodyH-1)
+	}
+	botH := max(4, (bodyH*45)/100)
+	if botH >= bodyH-2 {
+		botH = max(2, bodyH/2)
+	}
+	topH := max(2, bodyH-botH)
+	paneH := max(1, bodyH-topH)
+	return w, max(1, paneH-1)
+}
+
+func (m Model) inspectorMaxScroll() int {
+	paneW, contentH := m.inspectorContentDimensions()
+	total := renderedLineCount(m.inspectorLines, paneW, m.wrapLines)
+	return max(0, total-contentH)
+}
+
 func (m Model) composeAdaptiveSplit(width, height int, renderPrimary func(w, h int) []string) []string {
 	if !m.inspectorOpen {
 		return renderPrimary(width, height)
@@ -144,7 +173,7 @@ func (m Model) composeAdaptiveSplit(width, height int, renderPrimary func(w, h i
 		return m.renderInspectorPane(width, height)
 	}
 
-	if width >= 110 {
+	if width >= splitSideBySideMinWidth {
 		rightW := max(32, (width*44)/100)
 		leftW := max(24, width-rightW-1)
 		rightW = max(1, width-leftW-1)
@@ -438,6 +467,9 @@ func buildStreamInspectorLines(stream client.StreamInfo, ins *client.KeyInspecti
 				dashEmpty(s(g.LastDeliveredID)),
 				st.Dim.Render(pendSpan),
 			))
+			if len(g.PendingConsumers) > 0 {
+				lines = append(lines, "    "+st.Dim.Render("pending consumers:")+" "+st.Warn.Render(render.FormatPendingConsumers(g.PendingConsumers, 5)))
+			}
 		}
 	}
 

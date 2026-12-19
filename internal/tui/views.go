@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"charm.land/lipgloss/v2"
 
@@ -168,7 +169,7 @@ func (m Model) filteredNodes() []client.NodeSnapshot {
 	out := make([]client.NodeSnapshot, 0, len(m.topo.Nodes))
 	for _, n := range m.topo.Nodes {
 		state := nodeStateLabel(n)
-		if cf.matches(n.Role, n.Addr, fmt.Sprintf("shard%d", n.ShardIndex), state, n.Info.Engine, n.Info.Version) {
+		if cf.matches(n.Role, n.Addr, fmt.Sprintf("shard%d", n.ShardIndex), fmt.Sprintf("s%d", n.ShardIndex), state, n.Info.Engine, n.Info.Version) {
 			out = append(out, n)
 		}
 	}
@@ -392,7 +393,8 @@ func (m Model) engineVersionModeTag() string {
 		}
 	}
 	if eng != "" {
-		eng = strings.ToUpper(eng[:1]) + strings.ToLower(eng[1:])
+		r, size := utf8.DecodeRuneInString(eng)
+		eng = strings.ToUpper(string(r)) + strings.ToLower(eng[size:])
 	}
 	parts := make([]string, 0, 3)
 	if eng != "" {
@@ -623,7 +625,11 @@ func (m Model) renderFooter() string {
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	case OverlayYank:
 		left := " " + st.Title.Render("yank")
-		right := st.Dim.Render("1-3/Enter copy · j/k move · Esc cancel ")
+		keyRange := "1-3"
+		if m.activeView == ViewWorkbench {
+			keyRange = "1-4"
+		}
+		right := st.Dim.Render(keyRange + "/Enter copy · j/k move · Esc cancel ")
 		return composeBarBetween(left, right, w, st.FooterBar, st.Color)
 	case OverlaySort:
 		left := " " + st.Title.Render("sort")
@@ -681,6 +687,7 @@ func (m Model) restingHints() [][2]string {
 		}
 	case ViewPrefixes:
 		return [][2]string{
+			{"1-7", "view"},
 			{"Enter", "workbench"},
 			{"Space", "inspect"},
 			{"R", "rescan"},
@@ -689,6 +696,7 @@ func (m Model) restingHints() [][2]string {
 			{"s", "sort"},
 			{"y", "yank"},
 			{"?", "help"},
+			{"q", "quit"},
 		}
 	case ViewWorkbench:
 		if m.wbEditing {
@@ -871,6 +879,8 @@ func (m Model) renderTriageView(width, height int) []string {
 	emptyHint := "No active diagnostic findings (cluster healthy)"
 	if m.filters[ViewTriage] != "" {
 		emptyHint = "No findings match filter (press X to clear)"
+	} else if m.prefixRep == nil {
+		emptyHint = "No active findings (press 2 to run prefix/TTL scan)"
 	}
 
 	tableLines := renderVirtualStyledTable(
@@ -919,18 +929,29 @@ func (m Model) renderPrefixesView(width, height int) []string {
 			}
 			conf := ""
 			if m.prefixRep.ConfidencePct > 0 {
-				conf = fmt.Sprintf(" +-%.1f%%", m.prefixRep.ConfidencePct)
+				conf = fmt.Sprintf(" ±%.1f%%", m.prefixRep.ConfidencePct)
 			}
-			left = fmt.Sprintf(" %s sampled %s/%s keys%s · est %s · no-TTL %.1f%%",
-				srcTag,
-				render.FormatCount(m.prefixRep.SampledKeys),
-				render.FormatCount(m.prefixRep.TotalDBKeys),
-				conf,
-				render.FormatBytes(m.prefixRep.EstTotalBytes),
-				m.prefixRep.NoTTLPct,
-			)
+			if width < 95 {
+				left = fmt.Sprintf(" %s %s/%s%s · %s · no-TTL %.0f%%",
+					srcTag,
+					render.FormatCount(m.prefixRep.SampledKeys),
+					render.FormatCount(m.prefixRep.TotalDBKeys),
+					conf,
+					render.FormatBytes(m.prefixRep.EstTotalBytes),
+					m.prefixRep.NoTTLPct,
+				)
+			} else {
+				left = fmt.Sprintf(" %s sampled %s/%s keys%s · est %s · no-TTL %.1f%%",
+					srcTag,
+					render.FormatCount(m.prefixRep.SampledKeys),
+					render.FormatCount(m.prefixRep.TotalDBKeys),
+					conf,
+					render.FormatBytes(m.prefixRep.EstTotalBytes),
+					m.prefixRep.NoTTLPct,
+				)
+			}
 		}
-		out = append(out, composeBarBetween(left, st.Dim.Render(right), width, st.Masthead2, st.Color))
+		out = append(out, composeBarRightPriority(left, st.Dim.Render(right), width, st.Masthead2, st.Color))
 	}
 
 	rows, idxMap := m.getFilteredPrefixes()
@@ -941,7 +962,7 @@ func (m Model) renderPrefixesView(width, height int) []string {
 		{Title: "SHARE", MinWidth: 6, Weight: 0, RightAlign: true},
 		{Title: "EST_KEYS", MinWidth: 8, Weight: 1, RightAlign: true},
 		{Title: "NO_TTL%", MinWidth: 7, Weight: 0, RightAlign: true},
-		{Title: "IDLE_P50", MinWidth: 8, Weight: 0, RightAlign: true},
+		{Title: "IDLE_P50", MinWidth: 8, Weight: 0, RightAlign: true, HideBelow: narrowTableWidth},
 	}
 	ts := m.tableStates[ViewPrefixes]
 	s := redact.SanitizeInline
@@ -950,6 +971,8 @@ func (m Model) renderPrefixesView(width, height int) []string {
 		emptyHint = "Scanning keyspace prefixes..."
 	} else if m.filters[ViewPrefixes] != "" {
 		emptyHint = "No prefixes match filter (press X to clear)"
+	} else if m.prefixRep != nil && len(m.prefixRep.Prefixes) == 0 {
+		emptyHint = "No keys found (press R to rescan)"
 	}
 
 	tableH := max(1, height-len(out))
@@ -994,19 +1017,31 @@ func (m Model) renderPrefixesView(width, height int) []string {
 	return padLinesToHeight(out, height)
 }
 
+func (m Model) isClusterTopology() bool {
+	if m.topo == nil {
+		return false
+	}
+	return strings.EqualFold(m.topo.Mode, "cluster") ||
+		m.topo.SlotsAssigned > 0 ||
+		m.topo.UnassignedSlots > 0 ||
+		m.topo.MigratingSlots > 0 ||
+		m.topo.ImportingSlots > 0
+}
+
 func (m Model) renderNodesTable(width, height int) []string {
 	s := redact.SanitizeInline
 	rows := m.filteredNodes()
+	isCluster := m.isClusterTopology()
 	cols := []Column{
 		{Title: "ROLE", MinWidth: 4, Weight: 0},
-		{Title: "SHARD", MinWidth: 5, Weight: 0, RightAlign: true},
-		{Title: "ADDR", MinWidth: 14, Weight: 3, TruncMiddle: true},
+		{Title: "SHARD", MinWidth: 5, Weight: 0, RightAlign: true, HideBelow: narrowTableWidth},
+		{Title: "ADDR", MinWidth: 11, Weight: 3, TruncMiddle: true},
 		{Title: "SLOTS", MinWidth: 5, Weight: 0, RightAlign: true},
 		{Title: "KEYS", MinWidth: 6, Weight: 1, RightAlign: true},
 		{Title: "MEM", MinWidth: 7, Weight: 1, RightAlign: true},
 		{Title: "MAXMEM%", MinWidth: 7, Weight: 0, RightAlign: true},
 		{Title: "OPS/S", MinWidth: 6, Weight: 1, RightAlign: true},
-		{Title: "HIT%", MinWidth: 5, Weight: 0, RightAlign: true},
+		{Title: "HIT%", MinWidth: 5, Weight: 0, RightAlign: true, HideBelow: narrowTableWidth},
 		{Title: "RTT", MinWidth: 6, Weight: 0, RightAlign: true},
 		{Title: "STATE", MinWidth: 6, Weight: 1},
 	}
@@ -1027,6 +1062,10 @@ func (m Model) renderNodesTable(width, height int) []string {
 			if n.Role == "replica" {
 				role = "rep"
 				roleTone = ToneDim
+			}
+			shardTxt := "-"
+			if isCluster || n.ShardIndex > 0 || len(n.Slots) > 0 || n.SlotCount > 0 {
+				shardTxt = fmt.Sprintf("s%d", n.ShardIndex)
 			}
 			maxMemPct := "-"
 			maxMemTone := ToneDim
@@ -1052,7 +1091,7 @@ func (m Model) renderNodesTable(width, height int) []string {
 				Key: nodeEntityKey(n),
 				Cells: []Cell{
 					{Text: role, Tone: roleTone},
-					{Text: strconv.Itoa(n.ShardIndex), Tone: ToneDim},
+					{Text: shardTxt, Tone: ToneDim},
 					{Text: s(n.Addr), Tone: ToneBright, TruncMiddle: true},
 					{Text: strconv.Itoa(n.SlotCount), Tone: ToneDim},
 					{Text: render.FormatCount(n.TotalKeys), Tone: ToneDefault},
@@ -1083,7 +1122,7 @@ func (m Model) renderStreamsTable(width, height int) []string {
 		{Title: "GROUPS", MinWidth: 6, Weight: 0, RightAlign: true},
 		{Title: "PENDING", MinWidth: 7, Weight: 1, RightAlign: true},
 		{Title: "MAX_LAG", MinWidth: 7, Weight: 1, RightAlign: true},
-		{Title: "LAST_ID", MinWidth: 14, Weight: 2, TruncMiddle: true},
+		{Title: "LAST_ID", MinWidth: 14, Weight: 2, TruncMiddle: true, HideBelow: narrowTableWidth},
 	}
 	ts := m.tableStates[ViewStreams]
 	emptyHint := "No streams discovered"
@@ -1148,7 +1187,7 @@ func (m Model) renderSlowlogView(width, height int) []string {
 		{Title: "ID", MinWidth: 5, Weight: 0, RightAlign: true},
 		{Title: "TIME", MinWidth: 8, Weight: 0},
 		{Title: "DURATION", MinWidth: 8, Weight: 0, RightAlign: true},
-		{Title: "NODE", MinWidth: 12, Weight: 1, TruncMiddle: true},
+		{Title: "NODE", MinWidth: 12, Weight: 1, TruncMiddle: true, HideBelow: narrowTableWidth},
 		{Title: "CLIENT", MinWidth: 12, Weight: 1, TruncMiddle: true},
 		{Title: "COMMAND", MinWidth: 16, Weight: 4},
 	}
@@ -1209,10 +1248,10 @@ func (m Model) renderClientsTable(width, height int) []string {
 		{Title: "DB", MinWidth: 2, Weight: 0, RightAlign: true},
 		{Title: "CMD", MinWidth: 7, Weight: 1},
 		{Title: "IDLE", MinWidth: 5, Weight: 0, RightAlign: true},
-		{Title: "AGE", MinWidth: 5, Weight: 0, RightAlign: true},
+		{Title: "AGE", MinWidth: 5, Weight: 0, RightAlign: true, HideBelow: narrowTableWidth},
 		{Title: "QBUF", MinWidth: 6, Weight: 0, RightAlign: true},
 		{Title: "OMEM", MinWidth: 6, Weight: 0, RightAlign: true},
-		{Title: "FLAGS", MinWidth: 5, Weight: 0},
+		{Title: "FLAGS", MinWidth: 5, Weight: 0, HideBelow: narrowTableWidth},
 	}
 	ts := m.tableStates[ViewClients]
 	emptyHint := "No active client connections"

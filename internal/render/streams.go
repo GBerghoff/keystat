@@ -84,6 +84,15 @@ func StreamsText(streams []client.StreamInfo, st ui.Styles) string {
 		hdr := fmt.Sprintf("Groups: %s", redact.SanitizeInline(s.Key))
 		b.WriteString(st.Section.Render(hdr) + "\n")
 		b.WriteString(renderStreamGroupsTable(s.Groups, st))
+		for _, g := range s.Groups {
+			if len(g.PendingConsumers) == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "    %s %s\n",
+				st.Dim.Render(fmt.Sprintf("%s pending consumers:", redact.SanitizeInline(g.Name))),
+				st.Warn.Render(FormatPendingConsumers(g.PendingConsumers, 5)),
+			)
+		}
 	}
 	return b.String()
 }
@@ -132,6 +141,15 @@ func StreamsShort(streams []client.StreamInfo, st ui.Styles) string {
 			FormatCount(s.TotalPending),
 			FormatCount(s.MaxLag),
 		)
+		for _, g := range s.Groups {
+			if len(g.PendingConsumers) == 0 {
+				continue
+			}
+			fmt.Fprintf(&b, "    %s %s\n",
+				st.Dim.Render(fmt.Sprintf("%s pending consumers:", redact.SanitizeInline(g.Name))),
+				st.Warn.Render(FormatPendingConsumers(g.PendingConsumers, 3)),
+			)
+		}
 	}
 	writeMoreLine(&b, len(streams), limit, st)
 	return b.String()
@@ -182,4 +200,38 @@ func renderStreamGroupsTable(groups []client.StreamGroupInfo, st ui.Styles) stri
 			return st.Value.Render(padded)
 		}
 	})
+}
+
+// FormatPendingConsumers formats a concise comma-separated summary of consumers with pending entries.
+func FormatPendingConsumers(consumers []client.StreamConsumerInfo, maxShow int) string {
+	if len(consumers) == 0 {
+		return ""
+	}
+	limit := len(consumers)
+	if maxShow > 0 && limit > maxShow {
+		limit = maxShow
+	}
+	parts := make([]string, 0, limit+1)
+	for _, c := range consumers[:limit] {
+		name := redact.SanitizeInline(c.Name)
+		if name == "" {
+			name = "-"
+		}
+		if c.IdleMs > 0 {
+			parts = append(parts, fmt.Sprintf("%s (%s pending, idle %s)", name, FormatCount(c.Pending), formatIdleMs(c.IdleMs)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s (%s pending)", name, FormatCount(c.Pending)))
+		}
+	}
+	if len(consumers) > limit {
+		parts = append(parts, fmt.Sprintf("+%d more", len(consumers)-limit))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func formatIdleMs(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	return FormatDurationSec(ms / 1000)
 }

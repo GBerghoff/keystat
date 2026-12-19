@@ -55,7 +55,7 @@ func newRootCmd(rt *cliRuntime) *cobra.Command {
 
 	pf := root.PersistentFlags()
 	pf.StringVarP(&app.flags.profile, "profile", "P", "", "Saved connection profile name")
-	pf.StringVar(&app.flags.url, "url", "", "Valkey/Redis URL (valkey://, valkeys://, redis://, rediss://, unix://, or host:port)")
+	pf.StringVarP(&app.flags.url, "url", "u", "", "Valkey/Redis URL (valkey://, valkeys://, redis://, rediss://, unix://, or host:port)")
 	pf.StringVar(&app.flags.host, "host", "", "Server hostname")
 	pf.IntVarP(&app.flags.port, "port", "p", 0, "Server port")
 	pf.IntVarP(&app.flags.db, "db", "n", 0, "Logical database number")
@@ -111,6 +111,7 @@ func newDoctorCmd(app *cliApp) *cobra.Command {
 	var (
 		sample     int
 		skipSample bool
+		exitZero   bool
 	)
 	cmd := &cobra.Command{
 		Use:   "doctor",
@@ -146,7 +147,7 @@ func newDoctorCmd(app *cliApp) *cobra.Command {
 			); err != nil {
 				return err
 			}
-			if rep.ExitCode != 0 {
+			if !exitZero && rep.ExitCode != 0 {
 				return silentExitError{code: rep.ExitCode}
 			}
 			return nil
@@ -154,6 +155,7 @@ func newDoctorCmd(app *cliApp) *cobra.Command {
 	}
 	cmd.Flags().IntVar(&sample, "sample", 400, "Number of keys to sample for TTL/prefix checks")
 	cmd.Flags().BoolVar(&skipSample, "skip-sample", false, "Skip live keyspace prefix sampling")
+	cmd.Flags().BoolVar(&exitZero, "exit-zero", false, "Return exit code 0 even when warnings or critical findings are reported")
 	return cmd
 }
 
@@ -233,7 +235,7 @@ func newRDBCmd(app *cliApp) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "rdb <file>",
 		Short: "Analyze an offline RDB snapshot without connecting to a live server",
-		Args:  exactArgs(1),
+		Args:  exactOneArg(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode, err := app.outputMode()
 			if err != nil {
@@ -275,7 +277,7 @@ func newInspectCmd(app *cliApp) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "inspect <key>",
 		Short: "Inspect key type, encoding, memory usage, TTL, and redacted value preview",
-		Args:  exactArgs(1),
+		Args:  exactOneArg(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode, err := app.outputMode()
 			if err != nil {
@@ -601,6 +603,19 @@ func resolveDiffSpecs(args []string, leftFlag, rightFlag string) (string, string
 	return leftSpec, rightSpec, nil
 }
 
+var diffAdHocStrippedEnv = map[string]bool{
+	"KEYSTAT_PROFILE":  true,
+	"KEYSTAT_URL":      true,
+	"VALKEY_URL":       true,
+	"REDIS_URL":        true,
+	"KEYSTAT_PASSWORD": true,
+	"VALKEY_PASSWORD":  true,
+	"REDIS_PASSWORD":   true,
+	"REDISCLI_AUTH":    true,
+	"KEYSTAT_USER":     true,
+	"KEYSTAT_INSECURE": true,
+}
+
 func (a *cliApp) openDiffClient(cfg *config.File, baseOv config.Overrides, spec string) (*client.Client, string, error) {
 	ov := baseOv
 	ov.ProfileName = ""
@@ -621,7 +636,7 @@ func (a *cliApp) openDiffClient(cfg *config.File, baseOv config.Overrides, spec 
 	if ov.ProfileName == "" {
 		ov.URL = spec
 		lookup = func(key string) (string, bool) {
-			if key == "KEYSTAT_PROFILE" {
+			if diffAdHocStrippedEnv[key] {
 				return "", false
 			}
 			return a.rt.lookupEnv(key)
@@ -666,6 +681,7 @@ func newCmdCmd(app *cliApp) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			val = client.RedactReply(args, val)
 			return app.writeOutput(
 				mode,
 				val.ToJSONValue(),

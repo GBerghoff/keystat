@@ -92,3 +92,109 @@ func TestSaveLoadSymlinkAndValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCrossOriginIsolationHardening(t *testing.T) {
+	cfg := &File{
+		ActiveProfile: "prod",
+		Profiles: map[string]Profile{
+			"prod": {
+				URL:          "rediss://prod.cache.internal:6379",
+				User:         "prod-admin",
+				Password:     "inline-pw",
+				PasswordEnv:  "PROD_SECRET_ENV",
+				TLS:          true,
+				Insecure:     true,
+				Cert:         "/tmp/client.crt",
+				Key:          "/tmp/client.key",
+				AWSIAM:       true,
+				AWSRegion:    "us-east-1",
+				AWSCacheName: "prod-cache",
+			},
+			"tlsflag": {
+				URL:         "redis://tlsflag.internal:6379",
+				TLS:         true,
+				PasswordEnv: "PROD_SECRET_ENV",
+			},
+		},
+	}
+	env := map[string]string{
+		"PROD_SECRET_ENV": "prod-pass-123",
+		"KEYSTAT_PROFILE": "prod",
+	}
+	lookup := func(k string) (string, bool) {
+		v, ok := env[k]
+		return v, ok
+	}
+
+	// 1. KEYSTAT_PROFILE env var MUST NOT bypass cross-origin isolation when --url points elsewhere.
+	rEnvProf, err := ResolveWithLookup(cfg, Overrides{URL: "redis://other.internal:6379"}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(KEYSTAT_PROFILE + other --url) error: %v", err)
+	}
+	if rEnvProf.ProfileName != "" || rEnvProf.Password != "" || rEnvProf.Insecure || rEnvProf.Cert != "" || rEnvProf.Key != "" || rEnvProf.AWSIAM {
+		t.Fatalf("KEYSTAT_PROFILE leaked across origin: %+v", rEnvProf)
+	}
+
+	// 2. Explicit CLI -P prod + --url to foreign host MUST strip secrets, Insecure, mTLS cert/key, and AWSIAM.
+	rExplicitOther, err := ResolveWithLookup(cfg, Overrides{
+		ProfileName: "prod",
+		URL:         "redis://other.internal:6379",
+	}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(-P prod + other --url) error: %v", err)
+	}
+	if rExplicitOther.Password != "" || rExplicitOther.Insecure || rExplicitOther.Cert != "" || rExplicitOther.Key != "" || rExplicitOther.AWSIAM {
+		t.Fatalf("explicit -P leaked credentials/insecure to foreign host: %+v", rExplicitOther)
+	}
+
+	// 3. Profile with tls:true (redis:// URL + TLS:true) overridden with plaintext --url redis://samehost is cross-origin.
+	rPlainURL, err := ResolveWithLookup(cfg, Overrides{
+		ProfileName: "tlsflag",
+		URL:         "redis://tlsflag.internal:6379",
+	}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(tlsflag plaintext --url) error: %v", err)
+	}
+	if rPlainURL.Password != "" {
+		t.Fatalf("expected credentials stripped when plaintext URL overrides tls:true profile, got %+v", rPlainURL)
+	}
+
+	// 4. Downgrading a TLS profile via --tls=false (with or without --url) MUST NOT leak credentials over cleartext.
+	rDowngrade, err := ResolveWithLookup(cfg, Overrides{
+		ProfileName: "prod",
+		URL:         "rediss://prod.cache.internal:6379",
+		HasTLS:      true,
+		TLS:         false,
+	}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(--tls=false downgrade) error: %v", err)
+	}
+	if rDowngrade.Password != "" || rDowngrade.Insecure || rDowngrade.AWSIAM {
+		t.Fatalf("TLS downgrade leaked credentials: %+v", rDowngrade)
+	}
+
+	rDowngradeNoURL, err := ResolveWithLookup(cfg, Overrides{
+		HasTLS: true,
+		TLS:    false,
+	}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(--tls=false without URL) error: %v", err)
+	}
+	if rDowngradeNoURL.Password != "" || rDowngradeNoURL.Insecure || rDowngradeNoURL.AWSIAM {
+		t.Fatalf("TLS downgrade without URL leaked credentials: %+v", rDowngradeNoURL)
+	}
+
+	// 5. Same-origin override keeps credentials.
+	rSame, err := ResolveWithLookup(cfg, Overrides{
+		ProfileName: "tlsflag",
+		URL:         "redis://tlsflag.internal:6379",
+		HasTLS:      true,
+		TLS:         true,
+	}, lookup)
+	if err != nil {
+		t.Fatalf("ResolveWithLookup(same-origin tls) error: %v", err)
+	}
+	if rSame.Password != "prod-pass-123" || !rSame.TLS {
+		t.Fatalf("same-origin override unexpectedly dropped credentials: %+v", rSame)
+	}
+}

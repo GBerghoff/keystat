@@ -31,6 +31,8 @@ type Cell struct {
 	TruncMiddle bool
 }
 
+const narrowTableWidth = 76
+
 // Column describes one adaptive table column.
 type Column struct {
 	Title       string
@@ -38,6 +40,7 @@ type Column struct {
 	Weight      int
 	RightAlign  bool
 	TruncMiddle bool
+	HideBelow   int
 }
 
 // TableRow pairs a stable entity key (for refresh-safe cursor locking) with styled cells.
@@ -170,24 +173,18 @@ func renderVirtualStyledTable(
 	if !st.Color {
 		marginW = 2
 	}
-	widths := computeStyledColWidths(cols, width, marginW)
+	visCols, visIdx, visSortCol := selectVisibleColumns(cols, width, state.SortCol)
+	widths := computeStyledColWidths(visCols, width, marginW, visSortCol)
 
 	out := make([]string, 0, height)
 
 	var hdr strings.Builder
 	hdr.WriteString(strings.Repeat(" ", marginW))
-	for i, c := range cols {
+	for i, c := range visCols {
 		if i > 0 {
 			hdr.WriteByte(' ')
 		}
-		title := c.Title
-		if i == state.SortCol {
-			if state.SortDesc {
-				title += "▼"
-			} else {
-				title += "▲"
-			}
-		}
+		title := formatTableHeaderTitle(c.Title, widths[i], i == visSortCol, state.SortDesc)
 		hdr.WriteString(padPlainCell(title, widths[i], c.RightAlign, false))
 	}
 	out = append(out, renderSurfaceLine(hdr.String(), width, st.BandHeader, st.Color))
@@ -212,9 +209,9 @@ func renderVirtualStyledTable(
 	for rIdx := state.Offset; rIdx < end; rIdx++ {
 		row := buildRow(rIdx)
 		if rIdx == state.Selected {
-			out = append(out, renderSelectedTableRow(cols, row, widths, width, marginW, st))
+			out = append(out, renderSelectedTableRow(visCols, visIdx, row, widths, width, marginW, st))
 		} else {
-			out = append(out, renderRestingTableRow(cols, row, widths, width, marginW, st))
+			out = append(out, renderRestingTableRow(visCols, visIdx, row, widths, width, marginW, st))
 		}
 	}
 
@@ -224,7 +221,45 @@ func renderVirtualStyledTable(
 	return out
 }
 
-func renderSelectedTableRow(cols []Column, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
+func selectVisibleColumns(cols []Column, availWidth, sortCol int) ([]Column, []int, int) {
+	visCols := make([]Column, 0, len(cols))
+	visIdx := make([]int, 0, len(cols))
+	visSortCol := -1
+	for i, c := range cols {
+		if c.HideBelow > 0 && availWidth < c.HideBelow {
+			continue
+		}
+		if i == sortCol {
+			visSortCol = len(visCols)
+		}
+		visCols = append(visCols, c)
+		visIdx = append(visIdx, i)
+	}
+	if len(visCols) == 0 && len(cols) > 0 {
+		visCols = append(visCols, cols[0])
+		visIdx = append(visIdx, 0)
+		if sortCol == 0 {
+			visSortCol = 0
+		}
+	}
+	return visCols, visIdx, visSortCol
+}
+
+func formatTableHeaderTitle(title string, colWidth int, isSorted, sortDesc bool) string {
+	if !isSorted {
+		return title
+	}
+	arrow := "▲"
+	if sortDesc {
+		arrow = "▼"
+	}
+	if colWidth >= 2 && lipgloss.Width(title)+1 > colWidth {
+		return render.Truncate(title, colWidth-1) + arrow
+	}
+	return title + arrow
+}
+
+func renderSelectedTableRow(cols []Column, cellIdx []int, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
 	var plain strings.Builder
 	if !st.Color {
 		plain.WriteString("> ")
@@ -236,8 +271,9 @@ func renderSelectedTableRow(cols []Column, row TableRow, widths []int, totalWidt
 			plain.WriteByte(' ')
 		}
 		var cell Cell
-		if cIdx < len(row.Cells) {
-			cell = row.Cells[cIdx]
+		origIdx := cellIdx[cIdx]
+		if origIdx < len(row.Cells) {
+			cell = row.Cells[origIdx]
 		}
 		useMid := c.TruncMiddle || cell.TruncMiddle
 		plain.WriteString(padPlainCell(cell.Text, widths[cIdx], c.RightAlign, useMid))
@@ -245,7 +281,7 @@ func renderSelectedTableRow(cols []Column, row TableRow, widths []int, totalWidt
 	return renderSurfaceLine(plain.String(), totalWidth, st.SelectedRow, st.Color)
 }
 
-func renderRestingTableRow(cols []Column, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
+func renderRestingTableRow(cols []Column, cellIdx []int, row TableRow, widths []int, totalWidth, marginW int, st ui.Styles) string {
 	var line strings.Builder
 	line.WriteString(strings.Repeat(" ", marginW))
 	used := marginW
@@ -255,8 +291,9 @@ func renderRestingTableRow(cols []Column, row TableRow, widths []int, totalWidth
 			used++
 		}
 		var cell Cell
-		if cIdx < len(row.Cells) {
-			cell = row.Cells[cIdx]
+		origIdx := cellIdx[cIdx]
+		if origIdx < len(row.Cells) {
+			cell = row.Cells[origIdx]
 		}
 		useMid := c.TruncMiddle || cell.TruncMiddle
 		padded := padPlainCell(cell.Text, widths[cIdx], c.RightAlign, useMid)
@@ -447,7 +484,26 @@ func sliceFixedLines(lines []string, offset, height int) []string {
 	return padLinesToHeight(out, height)
 }
 
-func computeStyledColWidths(cols []Column, totalWidth, marginW int) []int {
+func renderedLineCount(lines []string, width int, wrap bool) int {
+	if len(lines) == 0 {
+		return 0
+	}
+	if !wrap || width <= 0 {
+		return len(lines)
+	}
+	total := 0
+	for _, l := range lines {
+		segs := wrapLine(l, width)
+		if len(segs) == 0 {
+			total++
+		} else {
+			total += len(segs)
+		}
+	}
+	return total
+}
+
+func computeStyledColWidths(cols []Column, totalWidth, marginW, sortCol int) []int {
 	gaps := max(0, len(cols)-1)
 	usable := max(len(cols), totalWidth-marginW-gaps)
 	widths := make([]int, len(cols))
@@ -456,6 +512,9 @@ func computeStyledColWidths(cols []Column, totalWidth, marginW int) []int {
 	sumMin := 0
 	for i, c := range cols {
 		w := max(1, c.MinWidth)
+		if i == sortCol {
+			w = max(w, lipgloss.Width(c.Title)+1)
+		}
 		widths[i] = w
 		sumMin += w
 		if c.Weight > 0 {
@@ -615,8 +674,4 @@ func equalFoldASCIIPrefix(hay, lowerNeedle string) bool {
 		}
 	}
 	return true
-}
-
-func matchesFilter(query string, fields ...string) bool {
-	return compileFilter(query).matches(fields...)
 }

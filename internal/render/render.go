@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -101,16 +102,27 @@ func PadLeft(s string, width int) string {
 	return strings.Repeat(" ", width-w) + s
 }
 
+func absInt64(v int64) uint64 {
+	if v >= 0 {
+		return uint64(v)
+	}
+	if v == math.MinInt64 {
+		return 1 << 63
+	}
+	pos := -v
+	if pos < 0 {
+		return 1 << 63
+	}
+	return uint64(pos)
+}
+
 // FormatBytes formats a byte count as a compact binary-unit string (e.g. "0 B", "1.4 KB", "3.8 GB").
 func FormatBytes(b int64) string {
 	sign := ""
-	var mag uint64
 	if b < 0 {
 		sign = "-"
-		mag = uint64(-(b + 1)) + 1
-	} else {
-		mag = uint64(b)
 	}
+	mag := absInt64(b)
 	if mag < 1024 {
 		return fmt.Sprintf("%s%d B", sign, mag)
 	}
@@ -127,13 +139,10 @@ func FormatBytes(b int64) string {
 // FormatCount formats an integer count with K/M/B suffixes (e.g. "312", "48.2K", "1.4M").
 func FormatCount(n int64) string {
 	sign := ""
-	var mag uint64
 	if n < 0 {
 		sign = "-"
-		mag = uint64(-(n + 1)) + 1
-	} else {
-		mag = uint64(n)
 	}
+	mag := absInt64(n)
 	switch {
 	case mag < 1_000:
 		return sign + strconv.FormatUint(mag, 10)

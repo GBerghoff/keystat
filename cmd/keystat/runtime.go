@@ -350,10 +350,10 @@ func wrapArgs(fn cobra.PositionalArgs) cobra.PositionalArgs {
 	}
 }
 
-func noArgs() cobra.PositionalArgs         { return wrapArgs(cobra.NoArgs) }
-func exactArgs(n int) cobra.PositionalArgs { return wrapArgs(cobra.ExactArgs(n)) }
-func maxArgs(n int) cobra.PositionalArgs   { return wrapArgs(cobra.MaximumNArgs(n)) }
-func minArgs(n int) cobra.PositionalArgs   { return wrapArgs(cobra.MinimumNArgs(n)) }
+func noArgs() cobra.PositionalArgs       { return wrapArgs(cobra.NoArgs) }
+func exactOneArg() cobra.PositionalArgs  { return wrapArgs(cobra.ExactArgs(1)) }
+func maxArgs(n int) cobra.PositionalArgs { return wrapArgs(cobra.MaximumNArgs(n)) }
+func minArgs(n int) cobra.PositionalArgs { return wrapArgs(cobra.MinimumNArgs(n)) }
 func rangeArgs(lo, hi int) cobra.PositionalArgs {
 	return wrapArgs(cobra.RangeArgs(lo, hi))
 }

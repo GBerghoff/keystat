@@ -331,8 +331,9 @@ func TestDiffTextAndShortNilAndIdentical(t *testing.T) {
 }
 
 func TestDiffTextAndShortDriftTruncationAndSanitization(t *testing.T) {
-	diffs := []diff.ItemDiff{
-		{
+	diffs := make([]diff.ItemDiff, 0, 13)
+	diffs = append(diffs,
+		diff.ItemDiff{
 			Category: "config",
 			Key:      "maxmemory-policy",
 			Left:     "allkeys-lru",
@@ -340,7 +341,7 @@ func TestDiffTextAndShortDriftTruncationAndSanitization(t *testing.T) {
 			Severity: diff.SeverityBreaking,
 			Note:     "one side uses noeviction\u202e",
 		},
-		{
+		diff.ItemDiff{
 			Category: "topology",
 			Key:      "replicas",
 			Left:     "1",
@@ -348,28 +349,28 @@ func TestDiffTextAndShortDriftTruncationAndSanitization(t *testing.T) {
 			Severity: diff.SeverityWarning,
 			Note:     "replica count differs",
 		},
-		{
+		diff.ItemDiff{
 			Category: "config",
 			Key:      "hz",
 			Left:     "10",
 			Right:    "20",
 			Severity: diff.SeverityInfo,
 		},
-		{
+		diff.ItemDiff{
 			Category: "custom",
 			Key:      "",
 			Left:     "",
 			Right:    "enabled",
 			Severity: diff.Severity("other"),
 		},
-		{
+		diff.ItemDiff{
 			Category: "",
 			Key:      "bare-key",
 			Left:     "a",
 			Right:    "b",
 			Severity: "",
 		},
-	}
+	)
 	// Add extra diffs to trigger >10 truncation in DiffShort.
 	for i := range 8 {
 		diffs = append(diffs, diff.ItemDiff{

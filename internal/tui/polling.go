@@ -251,6 +251,7 @@ func (m Model) execWorkbenchCmd(args []string, displayCmd string, wasWrite bool)
 				err:        err,
 			}
 		}
+		val = client.RedactReply(argsCopy, val)
 		return workbenchResultMsg{
 			profileGen: gen,
 			mode:       WorkbenchCMD,
@@ -265,13 +266,14 @@ func (m Model) execWorkbenchCmd(args []string, displayCmd string, wasWrite bool)
 func (m Model) execWorkbenchInspectCmd(key string) tea.Cmd {
 	c := m.client
 	gen := m.profileGen
+	displayKey := redact.SanitizeInline(redact.RedactString(key))
 	return func() tea.Msg {
 		start := time.Now()
 		if c == nil {
 			return workbenchResultMsg{
 				profileGen: gen,
 				mode:       WorkbenchInspect,
-				command:    key,
+				command:    displayKey,
 				err:        fmt.Errorf("no client configured"),
 			}
 		}
@@ -284,7 +286,7 @@ func (m Model) execWorkbenchInspectCmd(key string) tea.Cmd {
 			return workbenchResultMsg{
 				profileGen: gen,
 				mode:       WorkbenchInspect,
-				command:    key,
+				command:    displayKey,
 				durationMs: dur,
 				err:        err,
 			}
@@ -292,7 +294,7 @@ func (m Model) execWorkbenchInspectCmd(key string) tea.Cmd {
 		return workbenchResultMsg{
 			profileGen: gen,
 			mode:       WorkbenchInspect,
-			command:    key,
+			command:    displayKey,
 			durationMs: dur,
 			inspectVal: ins,
 		}

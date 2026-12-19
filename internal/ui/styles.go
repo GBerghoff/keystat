@@ -11,9 +11,9 @@ import (
 
 // ANSI 256 color tokens tuned for dark slate chrome and WCAG AA contrast.
 const (
-	ColorSecondary = "246"
+	ColorSecondary = "248"
 	ColorPass      = "42"
-	ColorFail      = "203"
+	ColorFail      = "210"
 	ColorWarn      = "214"
 	ColorValue     = "252"
 	ColorDivider   = "237"
@@ -107,13 +107,13 @@ func NewStylesWithBg(color, darkBg bool) Styles {
 			Value:   lipgloss.NewStyle().Foreground(lipgloss.Color("235")),
 			Dim:     lipgloss.NewStyle().Foreground(lipgloss.Color("240")),
 			Divider: lipgloss.NewStyle().Foreground(lipgloss.Color("251")),
-			Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color("28")),
-			Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("130")),
-			Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("160")),
+			Pass:    lipgloss.NewStyle().Foreground(lipgloss.Color("22")),
+			Warn:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("58")),
+			Fail:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("124")),
 			Accent:  lipgloss.NewStyle().Foreground(lipgloss.Color("25")),
-			Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color("130")),
+			Bool:    lipgloss.NewStyle().Foreground(lipgloss.Color("58")),
 
-			BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("28")),
+			BadgeGreen:  lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("22")),
 			BadgeYellow: lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("16")).Background(lipgloss.Color("214")).Padding(0, 1),
 			BadgeRed:    lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("231")).Background(lipgloss.Color("160")).Padding(0, 1),
 			BadgeRO:     lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("25")).Background(lipgloss.Color("189")).Padding(0, 1),

@@ -510,3 +510,137 @@ func TestAllocateShardQuotasAndReservoir(t *testing.T) {
 		t.Fatalf("unexpected sample count")
 	}
 }
+
+func TestScanSafetyBoundsAndPipelineChunking(t *testing.T) {
+	t.Run("empty cursor stops cleanly with warning", func(t *testing.T) {
+		srv := startMockServer(t, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("role:master\r\ndb0:keys=10,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				return arr(bulk(""), strArr())
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := client.New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := Run(context.Background(), c, Options{SampleSize: 10})
+		if err != nil {
+			t.Fatalf("Run empty cursor error: %v", err)
+		}
+		if rep.Exact || len(rep.Warnings) == 0 {
+			t.Fatalf("expected non-exact report with warning for empty cursor, got exact=%v warnings=%v", rep.Exact, rep.Warnings)
+		}
+	})
+
+	t.Run("zero-progress SCAN loop aborts at 1000 iterations", func(t *testing.T) {
+		var scanCalls atomic.Int32
+		srv := startMockServer(t, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("role:master\r\ndb0:keys=100,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				n := scanCalls.Add(1)
+				return arr(bulk(strconv.Itoa(int(n))), strArr())
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := client.New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 5 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := Run(context.Background(), c, Options{SampleSize: 10})
+		if err != nil {
+			t.Fatalf("Run zero-progress error: %v", err)
+		}
+		if scanCalls.Load() != maxEmptyScanIterations {
+			t.Fatalf("expected %d SCAN calls, got %d", maxEmptyScanIterations, scanCalls.Load())
+		}
+		if rep.Exact || len(rep.Warnings) == 0 {
+			t.Fatalf("expected warning on zero-progress abort, got exact=%v warnings=%v", rep.Exact, rep.Warnings)
+		}
+	})
+
+	t.Run("seen bound aborts vanished-key flood", func(t *testing.T) {
+		var page atomic.Int32
+		srv := startMockServer(t, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("role:master\r\ndb0:keys=100000,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				p := page.Add(1)
+				batch := make([]string, 500)
+				for i := range batch {
+					batch[i] = fmt.Sprintf("vanish:%d:%d", p, i)
+				}
+				return arr(bulk(strconv.Itoa(int(p))), strArr(batch...))
+			case "TYPE":
+				return "+none\r\n"
+			case "PTTL":
+				return ":-2\r\n"
+			case "MEMORY", "OBJECT":
+				return "$-1\r\n"
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := client.New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 5 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := Run(context.Background(), c, Options{SampleSize: 1})
+		if err != nil {
+			t.Fatalf("Run vanished flood error: %v", err)
+		}
+		if rep.Exact || len(rep.Warnings) == 0 {
+			t.Fatalf("expected warning on seen-key bound abort, got exact=%v warnings=%v", rep.Exact, rep.Warnings)
+		}
+	})
+
+	t.Run("oversized SCAN page is chunked to maxBatchSize", func(t *testing.T) {
+		const totalKeys = 600
+		pageKeys := make([]string, totalKeys)
+		for i := range totalKeys {
+			pageKeys[i] = fmt.Sprintf("item:%d", i)
+		}
+		var typeCalls atomic.Int32
+		srv := startMockServer(t, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("role:master\r\ndb0:keys=600,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				return arr(bulk("0"), strArr(pageKeys...))
+			case "TYPE":
+				typeCalls.Add(1)
+				return "+string\r\n"
+			case "PTTL":
+				return ":-1\r\n"
+			case "MEMORY":
+				return ":64\r\n"
+			case "OBJECT":
+				return ":5\r\n"
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := client.New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 5 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := Run(context.Background(), c, Options{Full: true, BatchSize: 256})
+		if err != nil {
+			t.Fatalf("Run oversized page error: %v", err)
+		}
+		if rep.SampledKeys != totalKeys || typeCalls.Load() != totalKeys {
+			t.Fatalf("sampled=%d typeCalls=%d want %d", rep.SampledKeys, typeCalls.Load(), totalKeys)
+		}
+	})
+}

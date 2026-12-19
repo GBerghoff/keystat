@@ -9,6 +9,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/GBerghoff/keystat/internal/client"
 	"github.com/GBerghoff/keystat/internal/config"
@@ -162,6 +163,8 @@ func (m Model) switchToProfile(name string) (Model, tea.Cmd) {
 	m.wbLastHeader = ""
 	m.wbOutputLines = nil
 	m.wbRawJSON = ""
+	m.wbSavedCMD = ""
+	m.wbSavedInspect = ""
 	m.closeInspector()
 	m.overlay = OverlayNone
 	m.errMsg = ""
@@ -205,6 +208,11 @@ func (m Model) buildCLICommand(subcmd string) string {
 	return strings.Join(parts, " ")
 }
 
+func isShellSafeByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+		c == '.' || c == '-' || c == '_' || c == ':' || c == '/' || c == '*'
+}
+
 func shellQuoteSafe(s string) string {
 	clean := redact.SanitizeInline(s)
 	if clean == "" {
@@ -212,9 +220,7 @@ func shellQuoteSafe(s string) string {
 	}
 	safe := true
 	for i := 0; i < len(clean); i++ {
-		c := clean[i]
-		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			c == '.' || c == '-' || c == '_' || c == ':' || c == '/' || c == '*') {
+		if !isShellSafeByte(clean[i]) {
 			safe = false
 			break
 		}
@@ -223,6 +229,42 @@ func shellQuoteSafe(s string) string {
 		return clean
 	}
 	return "'" + strings.ReplaceAll(clean, "'", `'\''`) + "'"
+}
+
+func shellJoinRedactedArgs(args []string) string {
+	red := redact.RedactCommandArgs(args)
+	quoted := make([]string, len(red))
+	for i, a := range red {
+		quoted[i] = shellQuoteSafe(a)
+	}
+	return strings.Join(quoted, " ")
+}
+
+func (m Model) buildWorkbenchYank() (primaryVal, jsonVal, cliSubcmd string) {
+	raw := strings.TrimSpace(m.wbInput.Text())
+	jsonVal = m.wbRawJSON
+
+	if m.wbMode == WorkbenchInspect {
+		redactedKey := redact.RedactString(raw)
+		primaryVal = redact.SanitizeInline(redactedKey)
+		if raw != "" {
+			cliSubcmd = "TYPE " + shellQuoteSafe(redactedKey)
+		}
+		return primaryVal, jsonVal, cliSubcmd
+	}
+
+	if args, err := parseCommandArgs(raw); err == nil && len(args) > 0 {
+		primaryVal = formatRedactedCommand(args)
+		cliSubcmd = shellJoinRedactedArgs(args)
+		return primaryVal, jsonVal, cliSubcmd
+	}
+	if raw != "" {
+		redacted := redact.RedactString(raw)
+		primaryVal = redact.SanitizeInline(redacted)
+		cliSubcmd = shellQuoteSafe(redacted)
+		return primaryVal, jsonVal, cliSubcmd
+	}
+	return "PING", jsonVal, "PING"
 }
 
 func (m Model) buildYankOptions() []yankOption {
@@ -279,22 +321,8 @@ func (m Model) buildYankOptions() []yankOption {
 			cliSubcmd = "CLIENT LIST"
 		}
 	case ViewWorkbench:
-		raw := strings.TrimSpace(m.wbInput.Text())
-		if args, err := parseCommandArgs(raw); err == nil && len(args) > 0 {
-			primaryVal = formatRedactedCommand(args)
-		} else {
-			primaryVal = redact.RedactString(raw)
-		}
-		if primaryVal == "" {
-			primaryVal = "PING"
-		}
 		primaryLabel = "workbench input"
-		jsonVal = m.wbRawJSON
-		if m.wbMode == WorkbenchInspect && raw != "" {
-			cliSubcmd = "TYPE " + shellQuoteSafe(raw)
-		} else {
-			cliSubcmd = primaryVal
-		}
+		primaryVal, jsonVal, cliSubcmd = m.buildWorkbenchYank()
 	}
 
 	var opts []yankOption
@@ -307,6 +335,12 @@ func (m Model) buildYankOptions() []yankOption {
 	if cliSubcmd != "" {
 		cliCmd := m.buildCLICommand(cliSubcmd)
 		opts = append(opts, yankOption{Key: '3', Label: "Copy redacted CLI command", Payload: cliCmd})
+	}
+	if m.activeView == ViewWorkbench && len(m.wbOutputLines) > 0 {
+		rendered := ansi.Strip(strings.Join(m.wbOutputLines, "\n"))
+		if strings.TrimSpace(rendered) != "" {
+			opts = append(opts, yankOption{Key: '4', Label: "Copy rendered output", Payload: rendered})
+		}
 	}
 	return opts
 }
@@ -472,6 +506,9 @@ func (m Model) executeCommandPalette(raw string) (tea.Model, tea.Cmd) {
 		return m.openProfilesOverlay(), nil
 	case "ro":
 		m.readOnly = true
+		if m.client != nil {
+			m.client.DisableWrite()
+		}
 		m.pendingWriteArgs = nil
 		m.pendingWriteRedacted = ""
 		m.setTimedStatus("Switched session to [RO] read-only mode", 4*time.Second)
@@ -479,7 +516,7 @@ func (m Model) executeCommandPalette(raw string) (tea.Model, tea.Cmd) {
 	case "inspect":
 		m.activeView = ViewWorkbench
 		m.closeInspector()
-		m.wbMode = WorkbenchInspect
+		m.setWorkbenchMode(WorkbenchInspect)
 		if rest != "" {
 			m.wbInput.SetText(rest)
 			return m.submitWorkbenchInput()
@@ -489,7 +526,7 @@ func (m Model) executeCommandPalette(raw string) (tea.Model, tea.Cmd) {
 	case "cmd":
 		m.activeView = ViewWorkbench
 		m.closeInspector()
-		m.wbMode = WorkbenchCMD
+		m.setWorkbenchMode(WorkbenchCMD)
 		if rest != "" {
 			m.wbInput.SetText(rest)
 			return m.submitWorkbenchInput()
@@ -507,201 +544,235 @@ func (m Model) executeCommandPalette(raw string) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) handleOverlayKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
-	k := msg.Key()
-	ks := msg.String()
-
 	switch m.overlay {
 	case OverlayHelp:
-		switch {
-		case k.Code == tea.KeyEscape, ks == "?", ks == "q":
-			m.overlay = OverlayNone
-		case ks == "j", k.Code == tea.KeyDown:
-			m.helpScroll++
-		case ks == "k", k.Code == tea.KeyUp:
-			m.helpScroll = max(0, m.helpScroll-1)
-		case k.Code == tea.KeyPgDown, ks == "ctrl+d":
-			m.helpScroll += max(1, m.height-6)
-		case k.Code == tea.KeyPgUp, ks == "ctrl+u":
-			m.helpScroll = max(0, m.helpScroll-max(1, m.height-6))
-		case ks == "g":
-			m.helpScroll = 0
-		case ks == "G":
-			m.helpScroll = len(m.helpLines())
-		}
-		return m, nil
-
+		return m.handleOverlayHelpKey(msg), nil
 	case OverlayFilter:
-		switch {
-		case k.Code == tea.KeyEscape:
-			m.filters[m.activeView] = m.filterRevert
-			m.overlay = OverlayNone
-			m.syncTableSelection(m.activeView)
-			return m, m.syncInspectorForSelection(false)
-		case k.Code == tea.KeyEnter:
-			m.filters[m.activeView] = strings.TrimSpace(m.filterEditor.Text())
-			m.overlay = OverlayNone
-			m.syncTableSelection(m.activeView)
-			return m, m.syncInspectorForSelection(false)
-		default:
-			if m.filterEditor.HandleKey(msg) {
-				m.filters[m.activeView] = strings.TrimSpace(m.filterEditor.Text())
-				ts := m.tableStates[m.activeView]
-				ts.Selected = 0
-				ts.Offset = 0
-				ts.SelectedKey = ""
-				m.tableStates[m.activeView] = ts
-				m.syncTableSelection(m.activeView)
-			}
-			return m, nil
-		}
-
+		return m.handleOverlayFilterKey(msg)
 	case OverlayCommand:
-		items := m.filteredPaletteItems()
-		switch {
-		case k.Code == tea.KeyEscape:
-			m.overlay = OverlayNone
-			return m, nil
-		case k.Code == tea.KeyUp:
-			if len(items) > 0 {
-				m.paletteSel = max(0, m.paletteSel-1)
-			}
-			return m, nil
-		case k.Code == tea.KeyDown:
-			if len(items) > 0 {
-				m.paletteSel = min(len(items)-1, m.paletteSel+1)
-			}
-			return m, nil
-		case k.Code == tea.KeyTab:
-			if len(items) > 0 {
-				sel := min(max(0, m.paletteSel), len(items)-1)
-				m.cmdEditor.SetText(items[sel].Command)
-			}
-			return m, nil
-		case k.Code == tea.KeyEnter:
-			text := strings.TrimSpace(m.cmdEditor.Text())
-			if text == "" && len(items) > 0 {
-				sel := min(max(0, m.paletteSel), len(items)-1)
-				text = items[sel].Command
-			}
-			return m.executeCommandPalette(text)
-		default:
-			if m.cmdEditor.HandleKey(msg) {
-				m.paletteSel = 0
-			}
-			return m, nil
-		}
-
+		return m.handleOverlayCommandKey(msg)
 	case OverlayConfirmWrite:
-		switch {
-		case ks == "y", ks == "Y":
-			return m.confirmPendingWrite()
-		case ks == "n", ks == "N", k.Code == tea.KeyEscape, k.Code == tea.KeyEnter:
-			m.pendingWriteArgs = nil
-			m.pendingWriteRedacted = ""
-			m.overlay = OverlayNone
-			m.setTimedStatus("Write command cancelled", 3*time.Second)
-			return m, nil
-		}
-		return m, nil
-
+		return m.handleOverlayConfirmWriteKey(msg)
 	case OverlayProfiles:
-		switch {
-		case k.Code == tea.KeyEscape, ks == "q":
-			m.overlay = OverlayNone
-			return m, nil
-		case ks == "j", k.Code == tea.KeyDown:
-			if len(m.profileList) > 0 {
-				m.profileSel = min(len(m.profileList)-1, m.profileSel+1)
-			}
-			return m, nil
-		case ks == "k", k.Code == tea.KeyUp:
-			m.profileSel = max(0, m.profileSel-1)
-			return m, nil
-		case k.Code == tea.KeyEnter:
-			if len(m.profileList) > 0 {
-				sel := min(max(0, m.profileSel), len(m.profileList)-1)
-				return m.switchToProfile(m.profileList[sel].Name)
-			}
-			m.overlay = OverlayNone
-			return m, nil
-		}
-		return m, nil
-
+		return m.handleOverlayProfilesKey(msg)
 	case OverlayYank:
-		opts := m.buildYankOptions()
-		switch {
-		case k.Code == tea.KeyEscape, ks == "q":
-			m.overlay = OverlayNone
-			return m, nil
-		case ks == "j", k.Code == tea.KeyDown:
-			if len(opts) > 0 {
-				m.popupSel = min(len(opts)-1, m.popupSel+1)
-			}
-			return m, nil
-		case ks == "k", k.Code == tea.KeyUp:
-			m.popupSel = max(0, m.popupSel-1)
-			return m, nil
-		case k.Code == tea.KeyEnter:
-			if len(opts) > 0 {
-				sel := min(max(0, m.popupSel), len(opts)-1)
-				return m.executeYank(opts[sel])
-			}
-			m.overlay = OverlayNone
-			return m, nil
-		default:
-			if len(ks) == 1 {
-				r := rune(ks[0])
-				for _, opt := range opts {
-					if opt.Key == r {
-						return m.executeYank(opt)
-					}
-				}
-			}
-		}
-		return m, nil
-
+		return m.handleOverlayYankKey(msg)
 	case OverlaySort:
-		opts := m.buildSortOptions()
-		switch {
-		case k.Code == tea.KeyEscape, ks == "q":
-			m.overlay = OverlayNone
-			return m, nil
-		case ks == "j", k.Code == tea.KeyDown:
-			if len(opts) > 0 {
-				m.popupSel = min(len(opts)-1, m.popupSel+1)
-			}
-			return m, nil
-		case ks == "k", k.Code == tea.KeyUp:
-			m.popupSel = max(0, m.popupSel-1)
-			return m, nil
-		case ks == "S", ks == "r", ks == "R":
+		return m.handleOverlaySortKey(msg), nil
+	default:
+		return m, nil
+	}
+}
+
+func (m Model) handleOverlayHelpKey(msg tea.KeyPressMsg) Model {
+	k := msg.Key()
+	ks := msg.String()
+	page := max(1, m.height-6)
+	maxScroll := m.helpMaxScroll()
+
+	switch {
+	case k.Code == tea.KeyEscape, k.Code == tea.KeyBackspace, ks == "?", ks == "q":
+		m.overlay = OverlayNone
+	case ks == "j", k.Code == tea.KeyDown:
+		m.helpScroll = min(maxScroll, m.helpScroll+1)
+	case ks == "k", k.Code == tea.KeyUp:
+		m.helpScroll = max(0, m.helpScroll-1)
+	case k.Code == tea.KeyPgDown, ks == "ctrl+d", ks == "]":
+		m.helpScroll = min(maxScroll, m.helpScroll+page)
+	case k.Code == tea.KeyPgUp, ks == "ctrl+u", ks == "[":
+		m.helpScroll = max(0, m.helpScroll-page)
+	case ks == "g":
+		m.helpScroll = 0
+	case ks == "G":
+		m.helpScroll = maxScroll
+	}
+	return m
+}
+
+func (m Model) handleOverlayFilterKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	switch k.Code {
+	case tea.KeyEscape:
+		m.filters[m.activeView] = m.filterRevert
+		m.overlay = OverlayNone
+		m.syncTableSelection(m.activeView)
+		return m, m.syncInspectorForSelection(false)
+	case tea.KeyEnter:
+		m.filters[m.activeView] = strings.TrimSpace(m.filterEditor.Text())
+		m.overlay = OverlayNone
+		m.syncTableSelection(m.activeView)
+		return m, m.syncInspectorForSelection(false)
+	default:
+		if m.filterEditor.HandleKey(msg) {
+			m.filters[m.activeView] = strings.TrimSpace(m.filterEditor.Text())
 			ts := m.tableStates[m.activeView]
-			ts.SortDesc = !ts.SortDesc
+			ts.Selected = 0
+			ts.Offset = 0
+			ts.SelectedKey = ""
 			m.tableStates[m.activeView] = ts
-			m.overlay = OverlayNone
 			m.syncTableSelection(m.activeView)
-			return m, nil
-		case k.Code == tea.KeyEnter:
-			if len(opts) > 0 {
-				sel := min(max(0, m.popupSel), len(opts)-1)
-				return m.applySortOption(opts[sel]), nil
-			}
-			m.overlay = OverlayNone
-			return m, nil
-		default:
-			if len(ks) == 1 {
-				r := rune(ks[0])
-				for _, opt := range opts {
-					if opt.Key == r {
-						return m.applySortOption(opt), nil
-					}
-				}
-			}
 		}
 		return m, nil
 	}
+}
 
+func (m Model) handleOverlayCommandKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	items := m.filteredPaletteItems()
+	switch k.Code {
+	case tea.KeyEscape:
+		m.overlay = OverlayNone
+		return m, nil
+	case tea.KeyUp:
+		if len(items) > 0 {
+			m.paletteSel = max(0, m.paletteSel-1)
+		}
+		return m, nil
+	case tea.KeyDown:
+		if len(items) > 0 {
+			m.paletteSel = min(len(items)-1, m.paletteSel+1)
+		}
+		return m, nil
+	case tea.KeyTab:
+		if len(items) > 0 {
+			sel := min(max(0, m.paletteSel), len(items)-1)
+			m.cmdEditor.SetText(items[sel].Command)
+		}
+		return m, nil
+	case tea.KeyEnter:
+		text := strings.TrimSpace(m.cmdEditor.Text())
+		if text == "" && len(items) > 0 {
+			sel := min(max(0, m.paletteSel), len(items)-1)
+			text = items[sel].Command
+		}
+		return m.executeCommandPalette(text)
+	default:
+		if m.cmdEditor.HandleKey(msg) {
+			m.paletteSel = 0
+		}
+		return m, nil
+	}
+}
+
+func (m Model) handleOverlayConfirmWriteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	ks := msg.String()
+	switch {
+	case ks == "y", ks == "Y":
+		return m.confirmPendingWrite()
+	case ks == "n", ks == "N", k.Code == tea.KeyEscape, k.Code == tea.KeyEnter:
+		m.pendingWriteArgs = nil
+		m.pendingWriteRedacted = ""
+		m.overlay = OverlayNone
+		m.setTimedStatus("Write command cancelled", 3*time.Second)
+		return m, nil
+	}
 	return m, nil
+}
+
+func (m Model) handleOverlayProfilesKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	ks := msg.String()
+	switch {
+	case k.Code == tea.KeyEscape, k.Code == tea.KeyBackspace, ks == "q":
+		m.overlay = OverlayNone
+		return m, nil
+	case ks == "j", k.Code == tea.KeyDown:
+		if len(m.profileList) > 0 {
+			m.profileSel = min(len(m.profileList)-1, m.profileSel+1)
+		}
+		return m, nil
+	case ks == "k", k.Code == tea.KeyUp:
+		m.profileSel = max(0, m.profileSel-1)
+		return m, nil
+	case k.Code == tea.KeyEnter:
+		if len(m.profileList) > 0 {
+			sel := min(max(0, m.profileSel), len(m.profileList)-1)
+			return m.switchToProfile(m.profileList[sel].Name)
+		}
+		m.overlay = OverlayNone
+		return m, nil
+	}
+	return m, nil
+}
+
+func (m Model) handleOverlayYankKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	k := msg.Key()
+	ks := msg.String()
+	opts := m.buildYankOptions()
+	switch {
+	case k.Code == tea.KeyEscape, k.Code == tea.KeyBackspace, ks == "q":
+		m.overlay = OverlayNone
+		return m, nil
+	case ks == "j", k.Code == tea.KeyDown:
+		if len(opts) > 0 {
+			m.popupSel = min(len(opts)-1, m.popupSel+1)
+		}
+		return m, nil
+	case ks == "k", k.Code == tea.KeyUp:
+		m.popupSel = max(0, m.popupSel-1)
+		return m, nil
+	case k.Code == tea.KeyEnter:
+		if len(opts) > 0 {
+			sel := min(max(0, m.popupSel), len(opts)-1)
+			return m.executeYank(opts[sel])
+		}
+		m.overlay = OverlayNone
+		return m, nil
+	default:
+		if len(ks) == 1 {
+			r := rune(ks[0])
+			for _, opt := range opts {
+				if opt.Key == r {
+					return m.executeYank(opt)
+				}
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m Model) handleOverlaySortKey(msg tea.KeyPressMsg) Model {
+	k := msg.Key()
+	ks := msg.String()
+	opts := m.buildSortOptions()
+	switch {
+	case k.Code == tea.KeyEscape, k.Code == tea.KeyBackspace, ks == "q":
+		m.overlay = OverlayNone
+		return m
+	case ks == "j", k.Code == tea.KeyDown:
+		if len(opts) > 0 {
+			m.popupSel = min(len(opts)-1, m.popupSel+1)
+		}
+		return m
+	case ks == "k", k.Code == tea.KeyUp:
+		m.popupSel = max(0, m.popupSel-1)
+		return m
+	case ks == "S":
+		ts := m.tableStates[m.activeView]
+		ts.SortDesc = !ts.SortDesc
+		m.tableStates[m.activeView] = ts
+		m.overlay = OverlayNone
+		m.syncTableSelection(m.activeView)
+		return m
+	case k.Code == tea.KeyEnter:
+		if len(opts) > 0 {
+			sel := min(max(0, m.popupSel), len(opts)-1)
+			return m.applySortOption(opts[sel])
+		}
+		m.overlay = OverlayNone
+		return m
+	default:
+		if len(ks) == 1 {
+			r := rune(ks[0])
+			for _, opt := range opts {
+				if opt.Key == r {
+					return m.applySortOption(opt)
+				}
+			}
+		}
+	}
+	return m
 }
 
 func (m Model) overlayBottomDrawer(base, drawer []string) []string {

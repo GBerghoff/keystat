@@ -38,31 +38,7 @@ func resolveVersion() string {
 // parse flags as expected while preserving negative Redis arguments like `-1`.
 func normalizeCmdSubcommandArgs(root *cobra.Command, args []string) []string {
 	pflags := root.PersistentFlags()
-	cmdIdx := -1
-	for i := 0; i < len(args); i++ {
-		tok := args[i]
-		if tok == "--" {
-			return args
-		}
-		if strings.HasPrefix(tok, "--") {
-			name, _, hasEq := strings.Cut(tok[2:], "=")
-			if f := pflags.Lookup(name); f != nil && !hasEq && isValueFlag(f) && i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
-			short := tok[1:2]
-			if f := pflags.ShorthandLookup(short); f != nil && len(tok) == 2 && isValueFlag(f) && i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		if tok == "cmd" {
-			cmdIdx = i
-		}
-		break
-	}
+	cmdIdx := findCmdSubcommandIndex(pflags, args)
 	if cmdIdx < 0 {
 		return args
 	}
@@ -70,10 +46,12 @@ func normalizeCmdSubcommandArgs(root *cobra.Command, args []string) []string {
 	out := make([]string, 0, len(args))
 	out = append(out, args[:cmdIdx+1]...)
 	var hoisted, rest []string
+	sawDoubleDash := false
 
 	for i := cmdIdx + 1; i < len(args); i++ {
 		tok := args[i]
 		if tok == "--" {
+			sawDoubleDash = true
 			rest = append(rest, args[i+1:]...)
 			break
 		}
@@ -81,32 +59,66 @@ func normalizeCmdSubcommandArgs(root *cobra.Command, args []string) []string {
 			hoisted = append(hoisted, tok)
 			continue
 		}
-		if strings.HasPrefix(tok, "--") {
-			name, _, hasEq := strings.Cut(tok[2:], "=")
-			if f := pflags.Lookup(name); f != nil {
-				hoisted = append(hoisted, tok)
-				if !hasEq && isValueFlag(f) && i+1 < len(args) {
-					i++
-					hoisted = append(hoisted, args[i])
-				}
-				continue
-			}
-		} else if len(tok) == 2 && tok[0] == '-' {
-			if f := pflags.ShorthandLookup(tok[1:]); f != nil {
-				hoisted = append(hoisted, tok)
-				if isValueFlag(f) && i+1 < len(args) {
-					i++
-					hoisted = append(hoisted, args[i])
-				}
-				continue
-			}
+		if next, ok := matchGlobalFlag(pflags, args, i); ok {
+			hoisted = append(hoisted, args[i:next+1]...)
+			i = next
+			continue
 		}
 		rest = append(rest, tok)
 	}
 
 	out = append(out, hoisted...)
+	if sawDoubleDash {
+		out = append(out, "--")
+	}
 	out = append(out, rest...)
 	return out
+}
+
+func findCmdSubcommandIndex(pflags *pflag.FlagSet, args []string) int {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "--" {
+			return -1
+		}
+		if next, ok := matchGlobalFlag(pflags, args, i); ok {
+			i = next
+			continue
+		}
+		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
+			continue
+		}
+		if tok == "cmd" {
+			return i
+		}
+		return -1
+	}
+	return -1
+}
+
+func matchGlobalFlag(pflags *pflag.FlagSet, args []string, i int) (endIdx int, recognized bool) {
+	tok := args[i]
+	var (
+		f     *pflag.Flag
+		hasEq bool
+	)
+	switch {
+	case strings.HasPrefix(tok, "--"):
+		var name string
+		name, _, hasEq = strings.Cut(tok[2:], "=")
+		f = pflags.Lookup(name)
+	case len(tok) == 2 && tok[0] == '-':
+		f = pflags.ShorthandLookup(tok[1:])
+	default:
+		return i, false
+	}
+	if f == nil {
+		return i, false
+	}
+	if !hasEq && isValueFlag(f) && i+1 < len(args) {
+		return i + 1, true
+	}
+	return i, true
 }
 
 func isValueFlag(f *pflag.Flag) bool {
@@ -129,7 +141,7 @@ func run(args []string, rt *cliRuntime) int {
 			code = exitcode.BadRequest
 		}
 		msg := redact.SanitizeInline(redact.RedactString(err.Error()))
-		fmt.Fprintf(rt.stderr, "Error: %s\n", msg)
+		_, _ = fmt.Fprintf(rt.stderr, "Error: %s\n", msg)
 		return code
 	}
 	return exitcode.OK

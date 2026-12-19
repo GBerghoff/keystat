@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/GBerghoff/keystat/internal/model"
 	"github.com/GBerghoff/keystat/internal/redact"
@@ -15,6 +16,7 @@ const (
 	defaultTopN          = 50
 	expiringSoonWindowMs = 300 * 1000
 	maxIdleSamples       = 512
+	maxExampleKeyBytes   = 512
 	reservoirSeed        = 0x9e3779b97f4a7c15
 )
 
@@ -350,10 +352,24 @@ func sortPrefixes(prefixes []model.PrefixStat, sortBy string) {
 }
 
 func safeExampleKey(rawKey, pattern string, collapsed bool) string {
+	var out string
 	if collapsed {
-		return redact.RedactString(pattern)
+		out = redact.RedactString(pattern)
+	} else {
+		out = redact.RedactString(redact.SanitizeInline(rawKey))
 	}
-	return redact.RedactString(redact.SanitizeInline(rawKey))
+	return truncateExampleKey(out)
+}
+
+func truncateExampleKey(s string) string {
+	if len(s) <= maxExampleKeyBytes {
+		return s
+	}
+	end := maxExampleKeyBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func pct(part, total int64) float64 {

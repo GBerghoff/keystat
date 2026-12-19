@@ -309,7 +309,7 @@ func newProfileAddCmd(app *cliApp) *cobra.Command {
 	}
 
 	f := cmd.Flags()
-	f.StringVar(&urlFlag, "url", "", "Valkey/Redis URL (without inline password)")
+	f.StringVarP(&urlFlag, "url", "u", "", "Valkey/Redis URL (without inline password)")
 	f.StringVar(&user, "user", "", "ACL username")
 	f.StringVar(&passwordEnv, "password-env", "", "Environment variable name storing the password")
 	f.IntVarP(&db, "db", "n", 0, "Logical database number")
@@ -334,7 +334,7 @@ func newProfileUseCmd(app *cliApp) *cobra.Command {
 	return &cobra.Command{
 		Use:               "use <name>",
 		Short:             "Set the active connection profile",
-		Args:              exactArgs(1),
+		Args:              exactOneArg(),
 		ValidArgsFunction: app.completeSingleProfileArg,
 		RunE: func(_ *cobra.Command, args []string) error {
 			mode, err := app.outputMode()
@@ -373,7 +373,7 @@ func newProfileRmCmd(app *cliApp) *cobra.Command {
 		Use:               "rm <name>",
 		Aliases:           []string{"remove", "delete"},
 		Short:             "Remove a saved connection profile",
-		Args:              exactArgs(1),
+		Args:              exactOneArg(),
 		ValidArgsFunction: app.completeSingleProfileArg,
 		RunE: func(_ *cobra.Command, args []string) error {
 			mode, err := app.outputMode()

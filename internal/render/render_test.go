@@ -528,6 +528,37 @@ func TestNodesTextAndShort(t *testing.T) {
 			t.Errorf("%s NodesShort missing expected details:\n%s", tc.name, sStripped)
 		}
 	}
+
+	// Shard 0 cluster replica with no slots must render "s0" (not "-").
+	clusterRep0 := &client.Topology{
+		Mode:          "cluster",
+		ClusterState:  "ok",
+		SlotsAssigned: 16384,
+		Nodes: []client.NodeSnapshot{
+			{Addr: "10.0.0.10:6379", Role: "primary", ShardIndex: 0, Slots: []client.SlotRange{{Start: 0, End: 16383}}, SlotCount: 16384},
+			{Addr: "10.0.0.11:6379", Role: "replica", ShardIndex: 0},
+		},
+	}
+	outCluster := ansi.Strip(NodesText(clusterRep0, plain))
+	for _, line := range strings.Split(outCluster, "\n") {
+		if strings.Contains(line, "10.0.0.11:6379") {
+			if !strings.Contains(line, " s0 ") {
+				t.Fatalf("expected shard 0 cluster replica to render s0, got line: %q", line)
+			}
+		}
+	}
+
+	// Standalone node with ShardIndex 0 and no slots still renders "-".
+	standaloneTopo := &client.Topology{
+		Mode: "standalone",
+		Nodes: []client.NodeSnapshot{
+			{Addr: "127.0.0.1:6379", Role: "primary", ShardIndex: 0},
+		},
+	}
+	outStandalone := ansi.Strip(NodesText(standaloneTopo, plain))
+	if strings.Contains(outStandalone, " s0 ") {
+		t.Fatalf("standalone node should not render s0:\n%s", outStandalone)
+	}
 }
 
 func TestStreamsTextAndShort(t *testing.T) {
@@ -544,7 +575,15 @@ func TestStreamsTextAndShort(t *testing.T) {
 			Node: "127.0.0.1:6379", Key: "orders:events\x1b[31m", Length: 45_000,
 			LastGeneratedID: "1700000-0", TotalPending: 120, MaxLag: 42,
 			Groups: []client.StreamGroupInfo{
-				{Name: "billing\u202e", Consumers: 4, Pending: 120, Lag: 42, LastDeliveredID: "1699999-0"},
+				{
+					Name: "billing\u202e", Consumers: 4, Pending: 120, Lag: 42, LastDeliveredID: "1699999-0",
+					PendingConsumers: []client.StreamConsumerInfo{
+						{Name: "worker-dead-03\x1b[31m", Pending: 37, IdleMs: 120_000},
+						{Name: "worker-02", Pending: 12, IdleMs: 500},
+						{Name: "worker-01", Pending: 4},
+						{Name: "worker-04", Pending: 1},
+					},
+				},
 				{Name: "audit", Consumers: 2, Pending: 0, Lag: 0, LastDeliveredID: ""},
 			},
 		},
@@ -563,6 +602,10 @@ func TestStreamsTextAndShort(t *testing.T) {
 			"STREAM", "LENGTH", "GROUPS", "PENDING", "MAX_LAG", "LAST_ID",
 			"orders:events", "Groups: orders:events",
 			"GROUP", "CONSUMERS", "LAG", "billing", "audit",
+			"billing pending consumers:",
+			"worker-dead-03 (37 pending, idle 2m)",
+			"worker-02 (12 pending, idle 500ms)",
+			"worker-01 (4 pending)",
 		} {
 			if !strings.Contains(stripped, want) {
 				t.Errorf("%s StreamsText missing %q in:\n%s", tc.name, want, stripped)
@@ -572,8 +615,15 @@ func TestStreamsTextAndShort(t *testing.T) {
 		short := StreamsShort(streams, tc.st)
 		assertNoUnsafeTerminalSequences(t, short)
 		sStripped := ansi.Strip(short)
-		if !strings.Contains(sStripped, "streams: 6") || !strings.Contains(sStripped, "+1 more") {
-			t.Errorf("%s StreamsShort unexpected:\n%s", tc.name, sStripped)
+		for _, want := range []string{
+			"streams: 6",
+			"billing pending consumers:",
+			"worker-dead-03 (37 pending, idle 2m)",
+			"+1 more",
+		} {
+			if !strings.Contains(sStripped, want) {
+				t.Errorf("%s StreamsShort missing %q in:\n%s", tc.name, want, sStripped)
+			}
 		}
 	}
 }

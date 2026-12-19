@@ -25,19 +25,20 @@ const (
 	// MaxFullScanKeys caps the maximum number of keys profiled during a full scan.
 	MaxFullScanKeys int64 = 5_000_000
 
-	defaultSampleSize    = 5000
-	defaultBatchSize     = 64
-	minBatchSize         = 16
-	maxBatchSize         = 256
-	defaultTopN          = 50
-	maxShardWorkers      = 4
-	minFloorPerShard     = 50
-	expiringSoonWindowMs = 300 * 1000
-	maxIdleSamples       = 512
-	reservoirSeed        = 0x9e3779b97f4a7c15
-	minBaselineRTT       = 2 * time.Millisecond
-	maxPacingSleep       = 25 * time.Millisecond
-	baseKeyOverheadBytes = 64
+	defaultSampleSize      = 5000
+	defaultBatchSize       = 64
+	minBatchSize           = 16
+	maxBatchSize           = 256
+	defaultTopN            = 50
+	maxShardWorkers        = 4
+	minFloorPerShard       = 50
+	expiringSoonWindowMs   = 300 * 1000
+	maxIdleSamples         = 512
+	reservoirSeed          = 0x9e3779b97f4a7c15
+	minBaselineRTT         = 2 * time.Millisecond
+	maxPacingSleep         = 25 * time.Millisecond
+	baseKeyOverheadBytes   = 64
+	maxEmptyScanIterations = 1000
 )
 
 // Options configures live keyspace prefix profiling.
@@ -300,6 +301,7 @@ type shardResult struct {
 	completedCursor bool
 	cappedFullScan  bool
 	usedMemFallback bool
+	abortWarning    string
 	typeCounts      map[string]int
 	prefixes        map[string]*shardPrefixAccum
 }
@@ -401,8 +403,10 @@ func scanShard(
 	}
 
 	seen := make(map[string]struct{})
+	maxSeen := maxSeenBound(quota, opts.full)
 	cursor := "0"
 	currentBatch := opts.batchSize
+	zeroProgress := 0
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -421,48 +425,113 @@ func scanShard(
 			return nil, err
 		}
 
-		batchKeys := dedupeKeys(keys, seen)
+		batchKeys, seenCapped := dedupeKeys(keys, seen, maxSeen)
 		batchKeys, truncated, hitCap := trimBatchToQuota(batchKeys, res.sampledKeys, quota, opts.full, globalSampled)
 		if hitCap {
 			res.cappedFullScan = true
 		}
 
+		prevSampled := res.sampledKeys
 		if len(batchKeys) > 0 {
-			samples, usedFallback, nextBatch, sleepDur, err := inspectBatch(ctx, c, target, batchKeys, currentBatch)
+			nextBatch, err := processScanBatch(ctx, c, target, res, batchKeys, currentBatch, globalSampled, reportProgress)
 			if err != nil {
 				return nil, err
 			}
 			currentBatch = nextBatch
-			if usedFallback {
-				res.usedMemFallback = true
-			}
-			for _, ks := range samples {
-				res.recordSample(ks)
-			}
-			if len(samples) > 0 {
-				cur := globalSampled.Add(int64(len(samples)))
-				reportProgress(cur)
-			}
-			if sleepDur > 0 {
-				if err := sleepContext(ctx, sleepDur); err != nil {
-					return nil, err
-				}
-			}
 		}
 
 		cursor = nextCursor
-		if cursor == "0" {
-			if !truncated {
-				res.completedCursor = true
-			}
-			break
-		}
-		if truncated {
+		stop, nextZero := evaluateShardProgress(res, target.Addr, cursor, truncated, seenCapped, hitCap, opts.full, quota, maxSeen, prevSampled, zeroProgress)
+		zeroProgress = nextZero
+		if stop {
 			break
 		}
 	}
 
 	return res, nil
+}
+
+func processScanBatch(
+	ctx context.Context,
+	c *client.Client,
+	target client.ScanTarget,
+	res *shardResult,
+	batchKeys []string,
+	currentBatch int,
+	globalSampled *atomic.Int64,
+	reportProgress func(int64),
+) (int, error) {
+	samples, usedFallback, nextBatch, sleepDur, err := inspectBatch(ctx, c, target, batchKeys, currentBatch)
+	if err != nil {
+		return currentBatch, err
+	}
+	if usedFallback {
+		res.usedMemFallback = true
+	}
+	for _, ks := range samples {
+		res.recordSample(ks)
+	}
+	if len(samples) > 0 {
+		cur := globalSampled.Add(int64(len(samples)))
+		reportProgress(cur)
+	}
+	if sleepDur > 0 {
+		if err := sleepContext(ctx, sleepDur); err != nil {
+			return nextBatch, err
+		}
+	}
+	return nextBatch, nil
+}
+
+func evaluateShardProgress(
+	res *shardResult,
+	addr, cursor string,
+	truncated, seenCapped, hitCap, full bool,
+	quota int64,
+	maxSeen int,
+	prevSampled int64,
+	zeroProgress int,
+) (stop bool, nextZero int) {
+	if cursor == "" {
+		res.abortWarning = fmt.Sprintf("shard %s returned empty SCAN cursor; stopping scan", redact.SanitizeInline(addr))
+		return true, zeroProgress
+	}
+	if cursor == "0" {
+		if !truncated && !seenCapped {
+			res.completedCursor = true
+		}
+		return true, zeroProgress
+	}
+	if (truncated && !full && res.sampledKeys >= quota) || hitCap {
+		return true, zeroProgress
+	}
+	if seenCapped {
+		res.abortWarning = fmt.Sprintf("shard %s scan aborted after reaching seen-key safety limit (%d keys)", redact.SanitizeInline(addr), maxSeen)
+		return true, zeroProgress
+	}
+	if res.sampledKeys == prevSampled {
+		zeroProgress++
+		if zeroProgress >= maxEmptyScanIterations {
+			res.abortWarning = fmt.Sprintf("shard %s scan aborted after %d consecutive zero-progress SCAN iterations", redact.SanitizeInline(addr), zeroProgress)
+			return true, zeroProgress
+		}
+		return false, zeroProgress
+	}
+	return false, 0
+}
+
+func maxSeenBound(quota int64, full bool) int {
+	if full {
+		return int(MaxFullScanKeys)
+	}
+	if quota <= 0 {
+		return 10000
+	}
+	bound := quota*4 + 10000
+	if bound > MaxFullScanKeys {
+		return int(MaxFullScanKeys)
+	}
+	return int(bound)
 }
 
 func scanNextPage(
@@ -492,19 +561,22 @@ func scanNextPage(
 	return nextCursor, keys, nil
 }
 
-func dedupeKeys(keys []string, seen map[string]struct{}) []string {
+func dedupeKeys(keys []string, seen map[string]struct{}, maxSeen int) (unique []string, capped bool) {
 	if len(keys) == 0 {
-		return nil
+		return nil, false
 	}
-	out := make([]string, 0, len(keys))
+	out := make([]string, 0, min(len(keys), maxBatchSize))
 	for _, k := range keys {
 		if _, dup := seen[k]; dup {
 			continue
 		}
+		if maxSeen > 0 && len(seen) >= maxSeen {
+			return out, true
+		}
 		seen[k] = struct{}{}
 		out = append(out, k)
 	}
-	return out
+	return out, false
 }
 
 func trimBatchToQuota(
@@ -537,6 +609,33 @@ func trimBatchToQuota(
 }
 
 func inspectBatch(
+	ctx context.Context,
+	c *client.Client,
+	target client.ScanTarget,
+	keys []string,
+	currentBatch int,
+) (samples []keySample, usedFallback bool, nextBatch int, sleepDur time.Duration, err error) {
+	nextBatch = currentBatch
+	samples = make([]keySample, 0, len(keys))
+	for start := 0; start < len(keys); start += maxBatchSize {
+		end := min(start+maxBatchSize, len(keys))
+		chunkSamples, chunkFallback, chunkNext, chunkSleep, err := inspectChunk(ctx, c, target, keys[start:end], nextBatch)
+		if err != nil {
+			return nil, false, nextBatch, sleepDur, err
+		}
+		samples = append(samples, chunkSamples...)
+		if chunkFallback {
+			usedFallback = true
+		}
+		nextBatch = chunkNext
+		if chunkSleep > sleepDur {
+			sleepDur = chunkSleep
+		}
+	}
+	return samples, usedFallback, nextBatch, sleepDur, nil
+}
+
+func inspectChunk(
 	ctx context.Context,
 	c *client.Client,
 	target client.ScanTarget,
@@ -805,6 +904,7 @@ func mergeShardResults(
 		allCompleted  = true
 		cappedFull    bool
 		usedFallback  bool
+		shardWarnings []string
 		typeCounts    = make(map[string]int)
 		merged        = make(map[string]*mergedPrefix)
 	)
@@ -827,6 +927,9 @@ func mergeShardResults(
 		}
 		if sr.usedMemFallback {
 			usedFallback = true
+		}
+		if sr.abortWarning != "" {
+			shardWarnings = append(shardWarnings, sr.abortWarning)
 		}
 
 		for t, cnt := range sr.typeCounts {
@@ -885,6 +988,7 @@ func mergeShardResults(
 	if cappedFull {
 		warnings = append(warnings, fmt.Sprintf("full scan stopped at safety limit of %d keys", MaxFullScanKeys))
 	}
+	warnings = append(warnings, shardWarnings...)
 
 	targetDisplay := c.Target().DisplayURL
 	if targetDisplay == "" {

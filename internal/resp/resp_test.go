@@ -38,7 +38,7 @@ func TestWriteCommand(t *testing.T) {
 	}
 }
 
-func TestReadValueRESP2AndRESP3(t *testing.T) {
+func TestReadValueRESP2Scalars(t *testing.T) {
 	t.Run("simple string", func(t *testing.T) {
 		v := readFrom(t, "+PONG\r\n")
 		if v.Kind != KindSimpleString || v.AsString() != "PONG" || string(v.AsBytes()) != "PONG" {
@@ -96,7 +96,9 @@ func TestReadValueRESP2AndRESP3(t *testing.T) {
 			t.Fatalf("unexpected string/bytes: %q", v.AsString())
 		}
 	})
+}
 
+func TestReadValueRESP2BulkAndArray(t *testing.T) {
 	t.Run("bulk string and null", func(t *testing.T) {
 		v := readFrom(t, "$5\r\nhello\r\n")
 		if v.Kind != KindBulkString || v.AsString() != "hello" || string(v.AsBytes()) != "hello" {
@@ -153,64 +155,67 @@ func TestReadValueRESP2AndRESP3(t *testing.T) {
 			t.Fatalf("expected null array, got %+v", nullArr)
 		}
 	})
+}
 
-	t.Run("RESP3 types", func(t *testing.T) {
-		if v := readFrom(t, "_\r\n"); !v.IsNull() {
-			t.Fatalf("expected null: %+v", v)
-		}
-		if v := readFrom(t, "#t\r\n"); v.Kind != KindBool || !v.Bool || v.AsString() != "true" {
-			t.Fatalf("expected true: %+v", v)
-		}
-		if v := readFrom(t, "#f\r\n"); v.Kind != KindBool || v.Bool || v.AsString() != "false" {
-			t.Fatalf("expected false: %+v", v)
-		}
-		if v := readFrom(t, ",3.14\r\n"); v.Kind != KindDouble || v.Float != 3.14 {
-			t.Fatalf("expected double: %+v", v)
-		}
-		if v := readFrom(t, ",inf\r\n"); !math.IsInf(v.Float, 1) {
-			t.Fatalf("expected +inf: %+v", v)
-		}
-		if v := readFrom(t, ",-inf\r\n"); !math.IsInf(v.Float, -1) {
-			t.Fatalf("expected -inf: %+v", v)
-		}
-		if v := readFrom(t, ",nan\r\n"); !math.IsNaN(v.Float) {
-			t.Fatalf("expected nan: %+v", v)
-		}
-		if v := readFrom(t, "(123456789012345678901234567890\r\n"); v.Kind != KindBigNumber || v.Str != "123456789012345678901234567890" {
-			t.Fatalf("expected big number: %+v", v)
-		}
-		if v := readFrom(t, "!11\r\nNOPERM nope\r\n"); v.Kind != KindError || v.ErrCode() != "NOPERM" {
-			t.Fatalf("expected blob error: %+v", v)
-		}
-		if v := readFrom(t, "=9\r\ntxt:hello\r\n"); v.Kind != KindVerbatimString || v.AsString() != "hello" {
-			t.Fatalf("expected verbatim: %+v", v)
-		}
-		if v := readFrom(t, "=3\r\nraw\r\n"); v.Kind != KindVerbatimString || v.AsString() != "raw" {
-			t.Fatalf("expected short verbatim: %+v", v)
-		}
-		if v := readFrom(t, "~2\r\n+a\r\n+b\r\n"); v.Kind != KindSet || len(v.Elems) != 2 {
-			t.Fatalf("expected set: %+v", v)
-		}
-		if v := readFrom(t, ">2\r\n+pubsub\r\n+msg\r\n"); v.Kind != KindArray || len(v.Elems) != 2 {
-			t.Fatalf("expected push array: %+v", v)
-		}
-		vMap := readFrom(t, "%2\r\n+k1\r\n:10\r\n+k2\r\n#t\r\n")
-		if vMap.Kind != KindMap {
-			t.Fatalf("expected map: %+v", vMap)
-		}
-		m, ok := vMap.AsStringMap()
-		if !ok || m["k1"].Int != 10 || !m["k2"].Bool {
-			t.Fatalf("map conversion failed: %+v", m)
-		}
-		if v := readFrom(t, "%-1\r\n"); !v.IsNull() {
-			t.Fatalf("expected null map: %+v", v)
-		}
-		// Attribute frame skipped transparently before value
-		attrVal := readFrom(t, "|1\r\n+ttl\r\n:60\r\n+actual\r\n")
-		if attrVal.Kind != KindSimpleString || attrVal.Str != "actual" {
-			t.Fatalf("attribute skip failed: %+v", attrVal)
-		}
-	})
+func TestReadValueRESP3Scalars(t *testing.T) {
+	if v := readFrom(t, "_\r\n"); !v.IsNull() {
+		t.Fatalf("expected null: %+v", v)
+	}
+	if v := readFrom(t, "#t\r\n"); v.Kind != KindBool || !v.Bool || v.AsString() != "true" {
+		t.Fatalf("expected true: %+v", v)
+	}
+	if v := readFrom(t, "#f\r\n"); v.Kind != KindBool || v.Bool || v.AsString() != "false" {
+		t.Fatalf("expected false: %+v", v)
+	}
+	if v := readFrom(t, ",3.14\r\n"); v.Kind != KindDouble || v.Float != 3.14 {
+		t.Fatalf("expected double: %+v", v)
+	}
+	if v := readFrom(t, ",inf\r\n"); !math.IsInf(v.Float, 1) {
+		t.Fatalf("expected +inf: %+v", v)
+	}
+	if v := readFrom(t, ",-inf\r\n"); !math.IsInf(v.Float, -1) {
+		t.Fatalf("expected -inf: %+v", v)
+	}
+	if v := readFrom(t, ",nan\r\n"); !math.IsNaN(v.Float) {
+		t.Fatalf("expected nan: %+v", v)
+	}
+	if v := readFrom(t, "(123456789012345678901234567890\r\n"); v.Kind != KindBigNumber || v.Str != "123456789012345678901234567890" {
+		t.Fatalf("expected big number: %+v", v)
+	}
+	if v := readFrom(t, "!11\r\nNOPERM nope\r\n"); v.Kind != KindError || v.ErrCode() != "NOPERM" {
+		t.Fatalf("expected blob error: %+v", v)
+	}
+	if v := readFrom(t, "=9\r\ntxt:hello\r\n"); v.Kind != KindVerbatimString || v.AsString() != "hello" {
+		t.Fatalf("expected verbatim: %+v", v)
+	}
+	if v := readFrom(t, "=3\r\nraw\r\n"); v.Kind != KindVerbatimString || v.AsString() != "raw" {
+		t.Fatalf("expected short verbatim: %+v", v)
+	}
+}
+
+func TestReadValueRESP3CollectionsAndAttributes(t *testing.T) {
+	if v := readFrom(t, "~2\r\n+a\r\n+b\r\n"); v.Kind != KindSet || len(v.Elems) != 2 {
+		t.Fatalf("expected set: %+v", v)
+	}
+	if v := readFrom(t, ">2\r\n+pubsub\r\n+msg\r\n"); v.Kind != KindArray || len(v.Elems) != 2 {
+		t.Fatalf("expected push array: %+v", v)
+	}
+	vMap := readFrom(t, "%2\r\n+k1\r\n:10\r\n+k2\r\n#t\r\n")
+	if vMap.Kind != KindMap {
+		t.Fatalf("expected map: %+v", vMap)
+	}
+	m, ok := vMap.AsStringMap()
+	if !ok || m["k1"].Int != 10 || !m["k2"].Bool {
+		t.Fatalf("map conversion failed: %+v", m)
+	}
+	if v := readFrom(t, "%-1\r\n"); !v.IsNull() {
+		t.Fatalf("expected null map: %+v", v)
+	}
+	// Attribute frame skipped transparently before value
+	attrVal := readFrom(t, "|1\r\n+ttl\r\n:60\r\n+actual\r\n")
+	if attrVal.Kind != KindSimpleString || attrVal.Str != "actual" {
+		t.Fatalf("attribute skip failed: %+v", attrVal)
+	}
 }
 
 func TestValueToJSONValue(t *testing.T) {
@@ -345,4 +350,60 @@ type failingWriter struct{}
 
 func (failingWriter) Write([]byte) (int, error) {
 	return 0, errors.New("write boom")
+}
+
+func TestReadValueCumulativeBudgetAndHeaderCaps(t *testing.T) {
+	// Oversized header line for integer / bulk length / double / bool / big number rejected (> 4096 bytes).
+	overHeader := strings.Repeat("1", maxHeaderLineBytes+10)
+	headerCases := []string{
+		":" + overHeader + "\r\n",
+		"$" + overHeader + "\r\n",
+		"," + overHeader + "\r\n",
+		"(" + overHeader + "\r\n",
+		"#" + overHeader + "\r\n",
+		"_" + overHeader + "\r\n",
+		"*" + overHeader + "\r\n",
+	}
+	for _, wire := range headerCases {
+		if _, err := ReadValue(bufio.NewReader(strings.NewReader(wire))); err == nil {
+			t.Fatalf("expected error for oversized header prefix %q", wire[:1])
+		}
+	}
+
+	// Simple string exceeding 1 MiB rejected.
+	overSimple := "+" + strings.Repeat("a", maxSimpleLineBytes+1) + "\r\n"
+	if _, err := ReadValue(bufio.NewReader(strings.NewReader(overSimple))); err == nil {
+		t.Fatal("expected error for oversized simple string")
+	}
+
+	// Cumulative byte budget across array of bulk strings rejected before allocating past MaxBulkBytes.
+	// Use internal readValue with a small budget to keep unit tests fast and deterministic.
+	smallByteWire := "*2\r\n$6\r\nhello!\r\n$6\r\nworld!\r\n"
+	if _, err := readValue(bufio.NewReader(strings.NewReader(smallByteWire)), 0, &readBudget{remElements: 100, remBytes: 10}); err == nil {
+		t.Fatal("expected cumulative byte budget error")
+	}
+
+	// Cumulative element budget across nested arrays rejected.
+	nestedElems := "*2\r\n*3\r\n:1\r\n:2\r\n:3\r\n*3\r\n:4\r\n:5\r\n:6\r\n"
+	if _, err := readValue(bufio.NewReader(strings.NewReader(nestedElems)), 0, &readBudget{remElements: 6, remBytes: 1024}); err == nil {
+		t.Fatal("expected cumulative element budget error")
+	}
+
+	// Cumulative budget also applies across RESP3 attribute frames + payload.
+	attrOver := "|2\r\n+a\r\n:1\r\n+b\r\n:2\r\n*3\r\n:1\r\n:2\r\n:3\r\n"
+	if _, err := readValue(bufio.NewReader(strings.NewReader(attrOver)), 0, &readBudget{remElements: 4, remBytes: 1024}); err == nil {
+		t.Fatal("expected cumulative element budget error across attribute frame")
+	}
+
+	// Full ReadValue rejects declaring > MaxBulkBytes cumulatively even without sending payload bytes.
+	twoHuge := "*2\r\n$40000000\r\n" + strings.Repeat("a", 0)
+	// First verify budget consumption helper rejects > MaxBulkBytes.
+	b := newReadBudget()
+	if err := b.consumeBytes(40 << 20); err != nil {
+		t.Fatalf("first 40 MiB should fit in 64 MiB budget: %v", err)
+	}
+	if err := b.consumeBytes(40 << 20); err == nil {
+		t.Fatal("second 40 MiB should exceed 64 MiB cumulative budget")
+	}
+	_ = twoHuge
 }

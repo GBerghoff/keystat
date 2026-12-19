@@ -165,6 +165,32 @@ func (m *Model) appendWorkbenchHistory(mode WorkbenchMode, redactedCmd string) {
 	_ = saveWorkbenchHistory(m.historyPath, m.wbHistory)
 }
 
+func (m *Model) setWorkbenchMode(target WorkbenchMode) {
+	if m.wbMode == target {
+		return
+	}
+	if m.wbMode == WorkbenchCMD {
+		m.wbSavedCMD = m.wbInput.Text()
+		m.wbMode = WorkbenchInspect
+		m.wbInput.SetText(m.wbSavedInspect)
+	} else {
+		m.wbSavedInspect = m.wbInput.Text()
+		m.wbMode = WorkbenchCMD
+		m.wbInput.SetText(m.wbSavedCMD)
+	}
+	m.wbHistoryIdx = -1
+}
+
+func (m Model) wbVisibleHeight() int {
+	bodyH := max(1, m.height-3)
+	return max(1, bodyH-3)
+}
+
+func (m Model) wbMaxScroll() int {
+	total := renderedLineCount(m.wbOutputLines, max(1, m.width), m.wrapLines)
+	return max(0, total-m.wbVisibleHeight())
+}
+
 func (m Model) submitWorkbenchInput() (Model, tea.Cmd) {
 	raw := strings.TrimSpace(m.wbInput.Text())
 	if raw == "" {
@@ -177,10 +203,11 @@ func (m Model) submitWorkbenchInput() (Model, tea.Cmd) {
 
 	if m.wbMode == WorkbenchInspect {
 		key := raw
-		m.appendWorkbenchHistory(WorkbenchInspect, redact.RedactString(key))
+		redactedKey := redact.SanitizeInline(redact.RedactString(key))
+		m.appendWorkbenchHistory(WorkbenchInspect, redactedKey)
 		m.wbLoading = true
 		m.wbLastErr = ""
-		m.wbLastHeader = "INSPECT " + redact.SanitizeInline(key)
+		m.wbLastHeader = "INSPECT " + redactedKey
 		m.wbScroll = 0
 		return m, m.execWorkbenchInspectCmd(key)
 	}
@@ -246,18 +273,19 @@ func (m Model) confirmPendingWrite() (Model, tea.Cmd) {
 func (m *Model) applyWorkbenchResult(msg workbenchResultMsg) {
 	m.wbLoading = false
 	m.wbScroll = 0
+	cmdLabel := redact.SanitizeInline(redact.RedactString(msg.command))
 	if msg.err != nil {
 		m.wbLastErr = redact.SanitizeInline(msg.err.Error())
 		m.wbLastRESP = nil
 		m.wbLastInspect = nil
-		m.wbLastHeader = fmt.Sprintf("%s ERROR (%dms) · %s", msg.mode.String(), msg.durationMs, redact.SanitizeInline(msg.command))
+		m.wbLastHeader = fmt.Sprintf("%s ERROR (%dms) · %s", msg.mode.String(), msg.durationMs, cmdLabel)
 		m.restyleWorkbenchForTheme()
 		return
 	}
 	m.wbLastErr = ""
 	m.wbLastRESP = msg.respVal
 	m.wbLastInspect = msg.inspectVal
-	m.wbLastHeader = fmt.Sprintf("%s OK (%dms) · %s", msg.mode.String(), msg.durationMs, redact.SanitizeInline(msg.command))
+	m.wbLastHeader = fmt.Sprintf("%s OK (%dms) · %s", msg.mode.String(), msg.durationMs, cmdLabel)
 	m.restyleWorkbenchForTheme()
 }
 
@@ -358,6 +386,14 @@ func (m Model) renderWorkbenchView(width, height int) []string {
 	if !st.Color {
 		modeTag = "[" + m.wbMode.String() + "]"
 	}
+	editBadge := ""
+	if m.wbEditing {
+		if st.Color {
+			editBadge = " " + st.BadgeYellow.Render("[EDIT]")
+		} else {
+			editBadge = " [EDIT]"
+		}
+	}
 	fmtTag := "RESP"
 	if m.wbMode == WorkbenchInspect {
 		fmtTag = "INSPECT"
@@ -369,7 +405,7 @@ func (m Model) renderWorkbenchView(width, height int) []string {
 	if m.wbEditing {
 		editHint = "Enter/Ctrl+R run · Up/Dn history · Esc nav"
 	}
-	hdr := composeBarRightPriority(" "+st.Title.Render("WORKBENCH")+" "+modeTag, st.Dim.Render(editHint)+" ", width, st.BandHeader, st.Color)
+	hdr := composeBarRightPriority(" "+st.Title.Render("WORKBENCH")+" "+modeTag+editBadge, st.Dim.Render(editHint)+" ", width, st.BandHeader, st.Color)
 
 	prompt := " cmd> "
 	if m.wbMode == WorkbenchInspect {
@@ -395,7 +431,16 @@ func (m Model) renderWorkbenchView(width, height int) []string {
 	if m.wrapLines {
 		wrapBadge = "w wrap:on"
 	}
-	outBand := composeBarRightPriority(" "+st.Section.Render(redact.SanitizeInline(outTitle)), st.Dim.Render(wrapBadge+" · "+fmtTag)+" ", width, st.BandHeader, st.Color)
+	rightMeta := wrapBadge + " · " + fmtTag
+	if height > 3 {
+		contentH := height - 3
+		totalOut := renderedLineCount(m.wbOutputLines, width, m.wrapLines)
+		if totalOut > contentH {
+			off := min(max(0, m.wbScroll), max(0, totalOut-contentH))
+			rightMeta = fmt.Sprintf("%d-%d/%d · %s", off+1, min(totalOut, off+contentH), totalOut, rightMeta)
+		}
+	}
+	outBand := composeBarRightPriority(" "+st.Section.Render(redact.SanitizeInline(outTitle)), st.Dim.Render(rightMeta)+" ", width, st.BandHeader, st.Color)
 
 	out := make([]string, 0, height)
 	out = append(out, hdr)

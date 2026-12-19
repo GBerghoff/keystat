@@ -41,11 +41,7 @@ func (c *Client) Streams(ctx context.Context, pattern string, limit int) ([]Stre
 			return nil, err
 		}
 		for _, key := range keys {
-			info, err := c.inspectStreamOnNode(ctx, addr, key)
-			if err != nil {
-				return nil, err
-			}
-			out = append(out, info)
+			out = append(out, c.inspectStreamOnNode(ctx, addr, key))
 		}
 	}
 
@@ -97,7 +93,7 @@ func (c *Client) scanStreamKeys(ctx context.Context, addr, pattern string, limit
 	return keys, nil
 }
 
-func (c *Client) inspectStreamOnNode(ctx context.Context, addr, key string) (StreamInfo, error) {
+func (c *Client) inspectStreamOnNode(ctx context.Context, addr, key string) StreamInfo {
 	info := StreamInfo{
 		Node: addr,
 		Key:  redact.SanitizeInline(key),
@@ -127,30 +123,117 @@ func (c *Client) inspectStreamOnNode(ctx context.Context, addr, key string) (Str
 			info.GroupsCount = int64(len(groups))
 		}
 	}
-	return info, nil
+	return info
 }
 
 func (c *Client) enrichGroupPending(ctx context.Context, addr, key string, g *StreamGroupInfo) {
 	if g.Name == "" {
 		return
 	}
-	pVal, err := c.DoOnAddr(ctx, addr, false, "XPENDING", key, g.Name)
-	if err != nil {
+	consumersByName := make(map[string]StreamConsumerInfo)
+	if pVal, err := c.DoOnAddr(ctx, addr, false, "XPENDING", key, g.Name); err == nil {
+		if elems, ok := pVal.AsSlice(); ok && len(elems) >= 3 {
+			if n, ok := elems[0].AsInt64(); ok {
+				g.Pending = n
+			}
+			if !elems[1].IsNull() {
+				g.PendingMinID = redact.SanitizeInline(elems[1].AsString())
+			}
+			if !elems[2].IsNull() {
+				g.PendingMaxID = redact.SanitizeInline(elems[2].AsString())
+			}
+			if len(elems) >= 4 && !elems[3].IsNull() {
+				parseXPendingConsumers(elems[3], consumersByName)
+			}
+		}
+	}
+	if g.Pending > 0 {
+		if cVal, err := c.DoOnAddr(ctx, addr, false, "XINFO", "CONSUMERS", key, g.Name); err == nil {
+			mergeXInfoConsumers(cVal, consumersByName)
+		}
+	}
+	g.PendingConsumers = sortedPendingConsumers(consumersByName)
+}
+
+func parseXPendingConsumers(val resp.Value, dst map[string]StreamConsumerInfo) {
+	rows, ok := val.AsSlice()
+	if !ok {
 		return
 	}
-	elems, ok := pVal.AsSlice()
-	if !ok || len(elems) < 3 {
+	for _, row := range rows {
+		pair, ok := row.AsSlice()
+		if !ok || len(pair) < 2 {
+			continue
+		}
+		name := redact.SanitizeInline(pair[0].AsString())
+		if name == "" {
+			continue
+		}
+		pending, ok := pair[1].AsInt64()
+		if !ok || pending <= 0 {
+			continue
+		}
+		cur := dst[name]
+		cur.Name = name
+		cur.Pending = pending
+		dst[name] = cur
+	}
+}
+
+func mergeXInfoConsumers(val resp.Value, dst map[string]StreamConsumerInfo) {
+	rows, ok := val.AsSlice()
+	if !ok {
 		return
 	}
-	if n, ok := elems[0].AsInt64(); ok {
-		g.Pending = n
+	for _, row := range rows {
+		m, ok := row.AsStringMap()
+		if !ok {
+			continue
+		}
+		name := redact.SanitizeInline(m["name"].AsString())
+		if name == "" {
+			continue
+		}
+		pending, _ := m["pending"].AsInt64()
+		idleMs, _ := m["idle"].AsInt64()
+		cur, exists := dst[name]
+		if pending <= 0 && (!exists || cur.Pending <= 0) {
+			continue
+		}
+		cur.Name = name
+		if pending > 0 {
+			cur.Pending = pending
+		}
+		if idleMs > 0 {
+			cur.IdleMs = idleMs
+		}
+		dst[name] = cur
 	}
-	if !elems[1].IsNull() {
-		g.PendingMinID = redact.SanitizeInline(elems[1].AsString())
+}
+
+func sortedPendingConsumers(consumersByName map[string]StreamConsumerInfo) []StreamConsumerInfo {
+	if len(consumersByName) == 0 {
+		return nil
 	}
-	if !elems[2].IsNull() {
-		g.PendingMaxID = redact.SanitizeInline(elems[2].AsString())
+	list := make([]StreamConsumerInfo, 0, len(consumersByName))
+	for _, ci := range consumersByName {
+		if ci.Pending > 0 {
+			list = append(list, ci)
+		}
 	}
+	if len(list) == 0 {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Pending != list[j].Pending {
+			return list[i].Pending > list[j].Pending
+		}
+		if list[i].IdleMs != list[j].IdleMs {
+			return list[i].IdleMs > list[j].IdleMs
+		}
+		return list[i].Name < list[j].Name
+	})
+	return list
 }
 
 func applyXInfoStream(info *StreamInfo, val resp.Value) {
