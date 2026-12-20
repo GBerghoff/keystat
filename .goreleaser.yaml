@@ -1,0 +1,83 @@
+version: 2
+
+project_name: keystat
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - main: ./cmd/keystat
+    binary: keystat
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{.Version}}
+
+archives:
+  - formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    format_overrides:
+      - goos: windows
+        formats: [zip]
+
+checksum:
+  name_template: "checksums.txt"
+
+sboms:
+  - artifacts: archive
+    documents:
+      - "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}.sbom.json"
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - sign-blob
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+    output: true
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - '^docs(\(.*\))?:'
+      - '^test(\(.*\))?:'
+      - '^chore(\(.*\))?:'
+      - '^ci(\(.*\))?:'
+
+release:
+  github:
+    owner: GBerghoff
+    name: keystat
+
+homebrew_casks:
+  - name: keystat
+    binaries:
+      - keystat
+    skip_upload: '{{ if or (eq (index .Env "REPO_PRIVATE") "true") (eq (index .Env "HOMEBREW_TAP_GITHUB_TOKEN") "") }}true{{ else }}auto{{ end }}'
+    repository:
+      owner: GBerghoff
+      name: homebrew-tap
+      branch: main
+      token: '{{ index .Env "HOMEBREW_TAP_GITHUB_TOKEN" }}'
+    homepage: "https://github.com/GBerghoff/keystat"
+    description: "Terminal UI and CLI to inspect and debug Valkey and Redis clusters"
+    hooks:
+      post:
+        install_steps: |
+          on_macos do
+            run "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "{{ .StagedPath }}/keystat"]
+          end

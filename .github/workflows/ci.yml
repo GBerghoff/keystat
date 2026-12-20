@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Check install.ps1 syntax
+        if: matrix.os == 'windows-latest'
+        shell: powershell
+        run: $errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("$PWD\install.ps1", [ref]$null, [ref]$errs); if ($errs) { throw ($errs -join "`n") }
+      - name: Check formatting
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Build
+        run: go build ./...
+      - name: Test (CGO_ENABLED=0)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -v -count=1 ./...
+      - name: Race detector tests
+        if: matrix.os == 'ubuntu-latest'
+        run: go test -race -count=1 ./...
+      - name: Vet
+        run: go vet ./...
+
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Check go.mod and install.sh syntax
+        run: |
+          go mod tidy -diff
+          sh -n install.sh
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: latest
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+      - name: Validate GoReleaser snapshot build
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7
+        with:
+          version: "~> v2"
+          args: build --snapshot --clean
+
+  live-engines:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: "1.26.x"
+          check-latest: true
+      - name: Start Valkey 8 and Redis 7 containers
+        shell: bash
+        run: |
+          docker run -d --name keystat-live-valkey -p 127.0.0.1:16379:6379 valkey/valkey:8.0-alpine --maxmemory 128mb --maxmemory-policy allkeys-lru
+          docker run -d --name keystat-live-redis -p 127.0.0.1:16380:6379 redis:7.4-alpine --maxmemory 128mb --maxmemory-policy noeviction
+          for port in 16379 16380; do
+            for i in $(seq 1 30); do
+              if docker exec $([ "$port" = "16379" ] && echo keystat-live-valkey || echo keystat-live-redis) sh -c "valkey-cli ping 2>/dev/null || redis-cli ping" | grep -q PONG; then
+                break
+              fi
+              sleep 1
+            done
+          done
+      - name: Run live Valkey 8 and Redis 7 tests
+        env:
+          KEYSTAT_LIVE_VALKEY_URL: redis://127.0.0.1:16379
+          KEYSTAT_LIVE_REDIS_URL: redis://127.0.0.1:16380
+        run: go test -v -p 1 -count=1 -tags=live -run '^TestLive' ./...
+      - name: Clean up containers
+        if: always()
+        shell: bash
+        run: docker rm -f keystat-live-valkey keystat-live-redis >/dev/null 2>&1 || true
