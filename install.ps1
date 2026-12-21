@@ -229,11 +229,18 @@
             }
             if ($bundleFetched) {
                 Write-Host "Verifying checksums.txt signature with cosign..."
-                & cosign verify-blob `
-                    --bundle $BundlePath `
-                    --certificate-identity-regexp '^https://github\.com/GBerghoff/keystat/\.github/workflows/release\.yml@refs/tags/v.*$' `
-                    --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' `
-                    $ChecksumsPath | Out-Null
+                $cosignArgs = @(
+                    "verify-blob",
+                    "--bundle", $BundlePath,
+                    "--certificate-identity-regexp", '^https://github\.com/GBerghoff/keystat/\.github/workflows/release\.yml@refs/tags/v.*$',
+                    "--certificate-oidc-issuer", 'https://token.actions.githubusercontent.com'
+                )
+                $cosignHelp = (& cosign verify-blob --help 2>&1 | Out-String)
+                if ($cosignHelp -match "--new-bundle-format") {
+                    $cosignArgs += "--new-bundle-format"
+                }
+                $cosignArgs += $ChecksumsPath
+                & cosign @cosignArgs | Out-Null
                 if ($LASTEXITCODE -ne 0) {
                     throw "Cosign signature verification failed for checksums.txt."
                 }

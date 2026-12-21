@@ -247,7 +247,12 @@ if command -v cosign >/dev/null 2>&1; then
 
     if [ "$BUNDLE_FETCHED" = "1" ]; then
         echo "Verifying checksums.txt signature with cosign..."
-        cosign verify-blob \
+        if cosign verify-blob --help 2>&1 | grep -q -- '--new-bundle-format'; then
+            set -- --new-bundle-format
+        else
+            set --
+        fi
+        cosign verify-blob "$@" \
             --bundle "$BUNDLE_PATH" \
             --certificate-identity-regexp '^https://github\.com/GBerghoff/keystat/\.github/workflows/release\.yml@refs/tags/v.*$' \
             --certificate-oidc-issuer 'https://token.actions.githubusercontent.com' \
