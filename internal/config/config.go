@@ -80,35 +80,36 @@ type File struct {
 
 // Overrides captures CLI flags supplied for a single invocation.
 type Overrides struct {
-	ProfileName    string
-	URL            string
-	Host           string
-	Port           int
-	User           string
-	Password       string
-	HasPassword    bool
-	DB             int
-	HasDB          bool
-	TLS            bool
-	HasTLS         bool
-	CACert         string
-	Cert           string
-	Key            string
-	ServerName     string
-	Insecure       bool
-	HasInsecure    bool
-	Cluster        bool
-	HasCluster     bool
-	SentinelMaster string
-	AWSIAM         bool
-	HasAWSIAM      bool
-	AWSRegion      string
-	AWSCacheName   string
-	AWSUser        string
-	AWSProfile     string
-	AWSService     string
-	Timeout        time.Duration
-	AllowWrite     bool
+	ProfileName        string
+	URL                string
+	Host               string
+	Port               int
+	User               string
+	Password           string
+	HasPassword        bool
+	DB                 int
+	HasDB              bool
+	TLS                bool
+	HasTLS             bool
+	CACert             string
+	Cert               string
+	Key                string
+	ServerName         string
+	Insecure           bool
+	HasInsecure        bool
+	Cluster            bool
+	HasCluster         bool
+	SentinelMaster     string
+	AWSIAM             bool
+	HasAWSIAM          bool
+	AWSRegion          string
+	AWSCacheName       string
+	AWSUser            string
+	AWSProfile         string
+	AWSService         string
+	Timeout            time.Duration
+	AllowWrite         bool
+	AllowCleartextAuth bool
 }
 
 // ResolvedTarget holds the concrete connection parameters used by client packages.
@@ -614,7 +615,9 @@ func ResolveWithLookup(cfg *File, ov Overrides, lookup func(string) (string, boo
 	}
 
 	// Environment variable layer
-	applyEnvLayer(res, lookup)
+	if err := applyEnvLayer(res, selectedName, prof, cliEndpoint, ep, ov, lookup); err != nil {
+		return nil, err
+	}
 
 	// Explicit CLI flags win over all other layers
 	if err := applyCLILayer(res, ov); err != nil {
@@ -719,7 +722,15 @@ func sameOrigin(prof Profile, overrideRaw string, ov Overrides) bool {
 	return ea.Network == eb.Network && strings.EqualFold(ea.Addr, eb.Addr) && profTLS == ovEffectiveTLS
 }
 
-func applyEnvLayer(res *ResolvedTarget, lookup func(string) (string, bool)) {
+func applyEnvLayer(
+	res *ResolvedTarget,
+	selectedName string,
+	prof Profile,
+	cliEndpoint string,
+	ep *ParsedEndpoint,
+	ov Overrides,
+	lookup func(string) (string, bool),
+) error {
 	if u := firstEnv(lookup, "KEYSTAT_USER", "VALKEY_USER", "REDIS_USER"); u != "" {
 		res.User = u
 	}
@@ -731,10 +742,8 @@ func applyEnvLayer(res *ResolvedTarget, lookup func(string) (string, bool)) {
 			res.DB = db
 		}
 	}
-	if tlsStr := firstEnv(lookup, "KEYSTAT_TLS", "VALKEY_TLS", "REDIS_TLS"); tlsStr != "" {
-		if b, err := strconv.ParseBool(tlsStr); err == nil {
-			res.TLS = b
-		}
+	if err := applyEnvTLS(res, selectedName, prof, cliEndpoint, ep, ov, lookup); err != nil {
+		return err
 	}
 	if ca := firstEnv(lookup, "KEYSTAT_CACERT", "VALKEY_CACERT", "REDIS_CACERT"); ca != "" {
 		res.CACert = ca
@@ -760,6 +769,68 @@ func applyEnvLayer(res *ResolvedTarget, lookup func(string) (string, bool)) {
 	if svc := firstEnv(lookup, "KEYSTAT_AWS_SERVICE"); svc != "" {
 		res.AWSService = svc
 	}
+	return nil
+}
+
+func applyEnvTLS(
+	res *ResolvedTarget,
+	selectedName string,
+	prof Profile,
+	cliEndpoint string,
+	ep *ParsedEndpoint,
+	ov Overrides,
+	lookup func(string) (string, bool),
+) error {
+	envKey, tlsStr := firstEnvWithKey(lookup, "KEYSTAT_TLS", "VALKEY_TLS", "REDIS_TLS")
+	if tlsStr == "" {
+		return nil
+	}
+	b, err := strconv.ParseBool(tlsStr)
+	if err != nil {
+		return nil
+	}
+	if !b && isUnsafeEnvTLSDowngrade(res, selectedName, prof, cliEndpoint, ep, ov) {
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf(
+				"refusing to downgrade TLS profile %q to plaintext via %s while credentials are configured; unset %s, pass --tls, or pass an explicit non-TLS --url",
+				selectedName, envKey, envKey,
+			),
+			nil,
+		)
+	}
+	res.TLS = b
+	return nil
+}
+
+func isUnsafeEnvTLSDowngrade(
+	res *ResolvedTarget,
+	selectedName string,
+	prof Profile,
+	cliEndpoint string,
+	ep *ParsedEndpoint,
+	ov Overrides,
+) bool {
+	if selectedName == "" || ov.AllowCleartextAuth {
+		return false
+	}
+	if ov.HasTLS && ov.TLS {
+		return false
+	}
+	if cliEndpoint != "" && ep != nil && !ep.TLS {
+		return false
+	}
+	profTLS := prof.TLS
+	if !profTLS && prof.URL != "" {
+		if pep, err := ParseEndpoint(prof.URL); err == nil {
+			profTLS = pep.TLS
+		}
+	}
+	if !profTLS {
+		return false
+	}
+	hasCreds := res.Password != "" || prof.Password != "" || prof.PasswordEnv != "" || res.AWSIAM || prof.AWSIAM
+	return hasCreds
 }
 
 func applyCLILayer(res *ResolvedTarget, ov Overrides) error {
@@ -895,12 +966,17 @@ func formatDisplayURL(res *ResolvedTarget) string {
 }
 
 func firstEnv(lookup func(string) (string, bool), keys ...string) string {
+	_, v := firstEnvWithKey(lookup, keys...)
+	return v
+}
+
+func firstEnvWithKey(lookup func(string) (string, bool), keys ...string) (string, string) {
 	for _, k := range keys {
 		if v, ok := lookup(k); ok && strings.TrimSpace(v) != "" {
-			return strings.TrimSpace(v)
+			return k, strings.TrimSpace(v)
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func firstEnvOK(lookup func(string) (string, bool), keys ...string) (string, bool) {

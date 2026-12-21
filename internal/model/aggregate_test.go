@@ -57,3 +57,43 @@ func TestBigKeyHeapAndTTLBuckets(t *testing.T) {
 		t.Fatalf("unexpected TTLBuckets: %+v", b)
 	}
 }
+
+func TestBigKeyHeapWouldAcceptAndTieBreak(t *testing.T) {
+	var nilHeap *BigKeyHeap
+	if nilHeap.WouldAccept(100) || nilHeap.WouldAcceptBytes(100, []byte("a")) {
+		t.Fatal("nil heap should reject candidates")
+	}
+
+	disabled := NewBigKeyHeap(-1, 15, 100)
+	if disabled.WouldAccept(100) || disabled.WouldAcceptBytes(100, []byte("a")) {
+		t.Fatal("disabled heap should reject candidates")
+	}
+
+	h := NewBigKeyHeap(2, 15, 100)
+	if !h.WouldAccept(10) || !h.WouldAcceptBytes(10, []byte("z")) {
+		t.Fatal("under-capacity heap should accept any candidate")
+	}
+	h.MaybeAdd(BigKeyCandidate{RawKey: "k:b", Pattern: "k:b", Type: "string", EstBytes: 500})
+	h.MaybeAdd(BigKeyCandidate{RawKey: "k:d", Pattern: "k:d", Type: "string", EstBytes: 500})
+
+	if h.WouldAccept(499) {
+		t.Fatal("smaller key should be rejected by WouldAccept")
+	}
+	if !h.WouldAccept(500) || !h.WouldAccept(501) {
+		t.Fatal("equal or larger key should pass WouldAccept")
+	}
+	if h.WouldAcceptBytes(499, []byte("k:a")) {
+		t.Fatal("smaller key should be rejected by WouldAcceptBytes")
+	}
+	if h.WouldAcceptBytes(500, []byte("k:e")) {
+		t.Fatal("equal-size lexicographically larger key should be rejected")
+	}
+	if !h.WouldAcceptBytes(500, []byte("k:a")) {
+		t.Fatal("equal-size lexicographically smaller key should be accepted")
+	}
+	h.MaybeAdd(BigKeyCandidate{RawKey: "k:a", Pattern: "k:a", Type: "string", EstBytes: 500})
+	got := h.Finalize(nil, nil)
+	if len(got) != 2 || got[0].Key != "k:a" || got[1].Key != "k:b" {
+		t.Fatalf("unexpected tie-broken top-2 keys: %+v", got)
+	}
+}

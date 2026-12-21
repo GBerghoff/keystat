@@ -257,10 +257,15 @@ func (m Model) renderPrefixesView(width, height int) []string {
 		func(i int) TableRow {
 			p := rows[i]
 			noTTLTone := ToneDim
-			if p.NoTTLPct >= 95 {
+			switch render.NoTTLSeverity(p.NoTTLPct, p.EstBytes, p.MemorySharePct) {
+			case 2:
+				noTTLTone = ToneFail
+			case 1:
 				noTTLTone = ToneWarn
-			} else if p.NoTTLPct > 0 {
-				noTTLTone = ToneDefault
+			default:
+				if p.NoTTLPct > 0 {
+					noTTLTone = ToneDefault
+				}
 			}
 			return TableRow{
 				Key: p.Pattern,
@@ -659,7 +664,7 @@ func (m Model) renderSlowlogView(width, height int) []string {
 
 func (m Model) renderClientsTable(width, height int) []string {
 	s := redact.SanitizeInline
-	rows := m.filteredClients()
+	rows, idxMap := m.getFilteredClients()
 	cols := []Column{
 		{Title: "ID", MinWidth: 4, Weight: 0, RightAlign: true},
 		{Title: "ADDR", MinWidth: 13, Weight: 2, TruncMiddle: true},
@@ -684,7 +689,12 @@ func (m Model) renderClientsTable(width, height int) []string {
 		cols,
 		len(rows),
 		func(i int) string { return clientEntityKey(rows[i]) },
-		nil,
+		func(k string) int {
+			if idx, ok := idxMap[k]; ok {
+				return idx
+			}
+			return -1
+		},
 		func(i int) TableRow {
 			c := rows[i]
 			qbufTone := ToneDefault

@@ -355,12 +355,11 @@ func WriteCommandBuffered(w *bufio.Writer, args ...string) error {
 	if len(args) == 0 {
 		return errors.New("resp: empty command")
 	}
-	var scratch [32]byte
-	if err := writeHeader(w, '*', len(args), scratch[:0]); err != nil {
+	if err := writeHeader(w, '*', len(args)); err != nil {
 		return err
 	}
 	for _, arg := range args {
-		if err := writeHeader(w, '$', len(arg), scratch[:0]); err != nil {
+		if err := writeHeader(w, '$', len(arg)); err != nil {
 			return err
 		}
 		if _, err := w.WriteString(arg); err != nil {
@@ -373,12 +372,17 @@ func WriteCommandBuffered(w *bufio.Writer, args ...string) error {
 	return nil
 }
 
-func writeHeader(w *bufio.Writer, prefix byte, n int, buf []byte) error {
-	buf = append(buf, prefix)
+func writeHeader(w *bufio.Writer, prefix byte, n int) error {
+	var hdr [64]byte
+	buf := append(hdr[:0], prefix)
 	buf = strconv.AppendInt(buf, int64(n), 10)
 	buf = append(buf, '\r', '\n')
-	_, err := w.Write(buf)
-	return err
+	for _, c := range buf {
+		if err := w.WriteByte(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ReadValue decodes a single bounded RESP2 or RESP3 value from r.

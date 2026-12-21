@@ -30,7 +30,11 @@ const (
 	hotKeyMinBatchBudget    = 12 * time.Millisecond
 	hotKeyMaxPaceSleep      = 15 * time.Millisecond
 	hotKeyTopPrefixDepth    = 2
-	hotKeyLFUThreshold      = 64
+	hotKeyLFUThresholdMax   = 64
+	hotKeyLFUThresholdMin   = 16
+	hotKeyLFULowMedianLimit = 6
+	hotKeyLFULowMedianFloor = 20
+	hotKeyLFUColdMaxWarn    = 5
 )
 
 // HotKeysOptions configures non-blocking hot-key and hot-prefix sampling.
@@ -102,6 +106,9 @@ type shardHotKeyResult struct {
 	idleHeap       *model.TopKHeap[sampledHotKey]
 	prefixMap      map[string]*hotPrefixAcc
 	sampledCount   int64
+	freqHist       [256]int64
+	freqSamples    int64
+	maxFreq        int64
 	hasLFU         bool
 	fellBackToIdle bool
 	warnings       []string
@@ -113,7 +120,7 @@ type hotPrefixAcc struct {
 	topPrefix      string
 	sampledKeys    int64
 	maxFreq        int64
-	hotCount       int64
+	freqBuckets    [hotKeyLFUThresholdMax + 1]int64
 	minIdleSeconds int64
 	hasIdle        bool
 	activeUnder60s int64
@@ -503,12 +510,15 @@ func recordShardHotKeySamples(items []sampledHotKey, initialMode string, res *sh
 		acc.sampledBytes += s.memoryBytes
 		if s.freqKnown {
 			res.hasLFU = true
+			res.freqSamples++
+			if s.freq > res.maxFreq {
+				res.maxFreq = s.freq
+			}
+			res.freqHist[clampInt64(s.freq, 0, 255)]++
 			if s.freq > acc.maxFreq {
 				acc.maxFreq = s.freq
 			}
-			if s.freq >= hotKeyLFUThreshold {
-				acc.hotCount++
-			}
+			acc.freqBuckets[clampInt64(s.freq, 0, hotKeyLFUThresholdMax)]++
 		}
 		if s.idleKnown && s.idleSeconds >= 0 {
 			if !acc.hasIdle || s.idleSeconds < acc.minIdleSeconds {
@@ -613,7 +623,20 @@ func detectLFUPipelineError(vals []resp.Value, keyCount int) string {
 		if idx >= len(vals) {
 			break
 		}
-		if vals[idx].Kind == resp.KindError && strings.Contains(strings.ToLower(vals[idx].Str), "lfu") {
+		if vals[idx].Kind != resp.KindError {
+			continue
+		}
+		lower := strings.ToLower(vals[idx].Str)
+		if strings.Contains(lower, "lfu") ||
+			strings.Contains(lower, "noperm") ||
+			strings.Contains(lower, "unknown subcommand") ||
+			strings.Contains(lower, "unknown command") ||
+			strings.Contains(lower, "not supported") ||
+			strings.Contains(lower, "unsupported") ||
+			strings.Contains(lower, "does not support") ||
+			strings.Contains(lower, "not allowed") ||
+			strings.Contains(lower, "disabled") ||
+			strings.Contains(lower, "forbidden") {
 			return vals[idx].Str
 		}
 	}
@@ -773,6 +796,12 @@ func mergeHotKeyShardResults(
 	lfuShards := 0
 	fellBackShards := 0
 
+	var (
+		globalHist       [256]int64
+		totalFreqSamples int64
+		globalMaxFreq    int64
+	)
+
 	for _, sr := range shardResults {
 		if sr.err != nil {
 			warnings = append(warnings, sr.err.Error())
@@ -783,6 +812,13 @@ func mergeHotKeyShardResults(
 		totalSampled += sr.sampledCount
 		if sr.hasLFU {
 			lfuShards++
+			totalFreqSamples += sr.freqSamples
+			if sr.maxFreq > globalMaxFreq {
+				globalMaxFreq = sr.maxFreq
+			}
+			for b := range globalHist {
+				globalHist[b] += sr.freqHist[b]
+			}
 		}
 		if sr.fellBackToIdle {
 			fellBackShards++
@@ -799,6 +835,11 @@ func mergeHotKeyShardResults(
 
 	if totalSampled == 0 {
 		return rankingMode, 0, []HotKeyEntry{}, []HotPrefixEntry{}, warnings
+	}
+
+	effectiveThreshold := adaptiveLFUThreshold(histogramMedian(globalHist, totalFreqSamples))
+	if rankingMode == "lfu" && totalFreqSamples > 0 && globalMaxFreq <= hotKeyLFUColdMaxWarn {
+		warnings = append(warnings, "all sampled keys have LFU frequency <= 5 (Valkey/Redis uses a logarithmic 0-255 LFU counter initialized to 5; keys may be cold or recently warmed up)")
 	}
 
 	worseFn := worseIdleSample
@@ -820,8 +861,40 @@ func mergeHotKeyShardResults(
 	}
 
 	keys = finalizeHotKeys(globalHeap.Items(), rankingMode)
-	prefixes = finalizeHotPrefixes(globalPrefixes, rankingMode, topN)
+	prefixes = finalizeHotPrefixes(globalPrefixes, rankingMode, topN, effectiveThreshold)
 	return rankingMode, totalSampled, keys, prefixes, warnings
+}
+
+func clampInt64(v, lo, hi int64) int64 {
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+
+func histogramMedian(hist [256]int64, total int64) int64 {
+	if total <= 0 {
+		return 0
+	}
+	target := (total + 1) / 2
+	var seen int64
+	for freq, count := range hist {
+		seen += count
+		if seen >= target {
+			return int64(freq)
+		}
+	}
+	return 255
+}
+
+func adaptiveLFUThreshold(medianFreq int64) int64 {
+	if medianFreq <= hotKeyLFULowMedianLimit {
+		return hotKeyLFULowMedianFloor
+	}
+	return max(int64(hotKeyLFUThresholdMin), min(int64(hotKeyLFUThresholdMax), medianFreq*3))
 }
 
 func finalizeHotKeys(winners []sampledHotKey, rankingMode string) []HotKeyEntry {
@@ -844,19 +917,24 @@ func finalizeHotKeys(winners []sampledHotKey, rankingMode string) []HotKeyEntry 
 	return keys
 }
 
-func finalizeHotPrefixes(globalPrefixes map[string]*hotPrefixAcc, rankingMode string, topN int) []HotPrefixEntry {
+func finalizeHotPrefixes(globalPrefixes map[string]*hotPrefixAcc, rankingMode string, topN int, lfuThreshold int64) []HotPrefixEntry {
 	prefixes := make([]HotPrefixEntry, 0, len(globalPrefixes))
+	thresh := clampInt64(lfuThreshold, 0, hotKeyLFUThresholdMax)
 	for _, acc := range globalPrefixes {
 		minIdle := int64(-1)
 		if acc.hasIdle {
 			minIdle = acc.minIdleSeconds
+		}
+		var hotCount int64
+		for f := thresh; f <= hotKeyLFUThresholdMax; f++ {
+			hotCount += acc.freqBuckets[f]
 		}
 		prefixes = append(prefixes, HotPrefixEntry{
 			Pattern:        acc.pattern,
 			TopPrefix:      acc.topPrefix,
 			SampledKeys:    acc.sampledKeys,
 			MaxFreq:        acc.maxFreq,
-			HotCount:       acc.hotCount,
+			HotCount:       hotCount,
 			MinIdleSeconds: minIdle,
 			ActiveUnder60s: acc.activeUnder60s,
 			SampledBytes:   acc.sampledBytes,
@@ -879,7 +957,9 @@ func mergeHotPrefixMaps(dst, src map[string]*hotPrefixAcc) {
 		}
 		d.sampledKeys += s.sampledKeys
 		d.sampledBytes += s.sampledBytes
-		d.hotCount += s.hotCount
+		for i := range d.freqBuckets {
+			d.freqBuckets[i] += s.freqBuckets[i]
+		}
 		d.activeUnder60s += s.activeUnder60s
 		if s.maxFreq > d.maxFreq {
 			d.maxFreq = s.maxFreq

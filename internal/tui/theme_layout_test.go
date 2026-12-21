@@ -523,25 +523,30 @@ func TestNarrow80x24ViewportColumnsAndChrome(t *testing.T) {
 		if got := strings.Split(m.View().Content, "\n")[0]; !strings.Contains(got, "poll 1.5s") {
 			t.Fatalf("expected 'poll 1.5s' in masthead for 1500ms, got: %q", got)
 		}
+		m.profileName = "very-long-production-cluster-profile-name-east"
+		m.pollingPaused = true
+		if got := strings.Split(m.View().Content, "\n")[0]; !strings.Contains(got, "[PAUSED]") {
+			t.Fatalf("expected right-priority [PAUSED] badge unclipped at 80 cols, got: %q", got)
+		}
 	})
 
-	t.Run("resting footer keeps help hint and breadcrumb badge", func(t *testing.T) {
+	t.Run("resting footer keeps help and quit hints and breadcrumb badge", func(t *testing.T) {
 		m := seedPopulatedModel(ui.NewStyles(false), false)
 		m.width = 80
 		m.height = 24
 		for _, v := range orderedViews {
 			m.activeView = v
 			footer := strings.Split(m.View().Content, "\n")[23]
-			if !strings.Contains(footer, "? help") {
-				t.Errorf("view %v footer at 80x24 missing '? help': %q", v, footer)
+			if !strings.Contains(footer, "? help") || !strings.Contains(footer, "q quit") {
+				t.Errorf("view %v footer at 80x24 missing '? help' or 'q quit': %q", v, footer)
 			}
 		}
 
 		m.activeView = ViewClients
 		m.navStack = []navCrumb{{view: ViewTriage, targetView: ViewClients, label: "Triage:HOG"}}
 		bcFooter := strings.Split(m.View().Content, "\n")[23]
-		if !strings.Contains(bcFooter, "<- 1:Tri (Esc)") || !strings.Contains(bcFooter, "? help") {
-			t.Fatalf("expected breadcrumb badge and '? help' in footer, got: %q", bcFooter)
+		if !strings.Contains(bcFooter, "<- 1:Tri (Esc)") || !strings.Contains(bcFooter, "? help") || !strings.Contains(bcFooter, "q quit") {
+			t.Fatalf("expected breadcrumb badge, '? help', and 'q quit' in footer, got: %q", bcFooter)
 		}
 	})
 
@@ -650,4 +655,79 @@ func TestNarrow80x24ViewportColumnsAndChrome(t *testing.T) {
 			t.Fatalf("expected 'Ctrl+U clear' hint in Workbench [EDIT] mode:\n%s", wbEditView)
 		}
 	})
+}
+
+func TestPrefixNoTTLSeverityStylingAndInspectorMinAvgMax(t *testing.T) {
+	st := ui.NewStylesWithBg(true, true)
+	m := seedPopulatedModel(st, false)
+	m.activeView = ViewPrefixes
+	m.width = 120
+	m.height = 28
+	m.prefixRep.Prefixes = []model.PrefixStat{
+		{
+			Pattern:        "hog:cache:<uuid>",
+			TopPrefix:      "hog:cache:*",
+			DominantType:   "string",
+			SampledKeys:    100,
+			SampledBytes:   100 * 4096,
+			EstBytes:       40 << 20,
+			MemorySharePct: 40.0,
+			MinKeyBytes:    128,
+			MaxKeyBytes:    16384,
+			NoTTLPct:       99.0,
+		},
+		{
+			Pattern:        "amber:cache:<int>",
+			TopPrefix:      "amber:cache:*",
+			DominantType:   "string",
+			SampledKeys:    50,
+			SampledBytes:   50 * 2048,
+			EstBytes:       8 << 20,
+			MemorySharePct: 8.0,
+			MinKeyBytes:    0,
+			MaxKeyBytes:    8192,
+			NoTTLPct:       97.0,
+		},
+		{
+			Pattern:        "tiny:cfg:<int>",
+			TopPrefix:      "tiny:cfg:*",
+			DominantType:   "string",
+			SampledKeys:    10,
+			SampledBytes:   10 * 512,
+			EstBytes:       256 << 10,
+			MemorySharePct: 0.2,
+			NoTTLPct:       100.0,
+		},
+	}
+	m.tableStates[ViewPrefixes] = TableState{Selected: 2, SelectedKey: "tiny:cfg:<int>", SortCol: 2, SortDesc: true}
+	viewOut := m.View().Content
+
+	// Selected row uses SelectedRow surface; verify unselected resting rows for hog (Fail) and amber (Warn).
+	if !strings.Contains(viewOut, st.Fail.Render("  99.0%")) && !strings.Contains(viewOut, st.Fail.Render(" 99.0%")) && !strings.Contains(viewOut, st.Fail.Render("99.0%")) {
+		t.Fatalf("expected >=32 MiB no-TTL prefix to render in Fail (red) style")
+	}
+	if !strings.Contains(viewOut, st.Warn.Render("  97.0%")) && !strings.Contains(viewOut, st.Warn.Render(" 97.0%")) && !strings.Contains(viewOut, st.Warn.Render("97.0%")) {
+		t.Fatalf("expected 8 MiB no-TTL prefix to render in Warn (amber) style")
+	}
+
+	// Move selection off tiny row so tiny row renders as resting and verify it does NOT get Warn/Fail.
+	m.tableStates[ViewPrefixes] = TableState{Selected: 0, SelectedKey: "hog:cache:<uuid>", SortCol: 2, SortDesc: true}
+	viewOut2 := m.View().Content
+	if strings.Contains(viewOut2, st.Warn.Render(" 100.0%")) || strings.Contains(viewOut2, st.Warn.Render("100.0%")) ||
+		strings.Contains(viewOut2, st.Fail.Render(" 100.0%")) || strings.Contains(viewOut2, st.Fail.Render("100.0%")) {
+		t.Fatalf("expected <1 MiB prefix with 100%% no-TTL not to use Warn/Fail style")
+	}
+
+	// Prefix inspector uses MinKeyBytes (128 B) instead of avgBytes (4.0 KB) when MinKeyBytes > 0.
+	plain := ui.NewStyles(false)
+	linesWithMin := strings.Join(buildPrefixInspectorLines(m.prefixRep.Prefixes[0], m.prefixRep, plain), "\n")
+	if !strings.Contains(linesWithMin, "128 B / 4.0 KB / 16.0 KB") {
+		t.Fatalf("expected Min/Avg/Max '128 B / 4.0 KB / 16.0 KB' using MinKeyBytes, got:\n%s", linesWithMin)
+	}
+
+	// Prefix inspector falls back to avgBytes when MinKeyBytes <= 0.
+	linesFallback := strings.Join(buildPrefixInspectorLines(m.prefixRep.Prefixes[1], m.prefixRep, plain), "\n")
+	if !strings.Contains(linesFallback, "2.0 KB / 2.0 KB / 8.0 KB") {
+		t.Fatalf("expected Min/Avg/Max fallback '2.0 KB / 2.0 KB / 8.0 KB' when MinKeyBytes is 0, got:\n%s", linesFallback)
+	}
 }

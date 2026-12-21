@@ -386,3 +386,91 @@ func TestExplicitSNITildeExpansionAWSServiceAndWriteAtomic(t *testing.T) {
 		}
 	})
 }
+
+func TestEnvTLSDowngradeProtection(t *testing.T) {
+	cfg := &File{
+		ActiveProfile: "prod",
+		Profiles: map[string]Profile{
+			"prod": {
+				URL:         "rediss://prod.cache.internal:6379",
+				TLS:         true,
+				PasswordEnv: "PROD_PASS",
+			},
+			"tlsflag": {
+				URL:      "redis://tlsflag.cache.internal:6379",
+				TLS:      true,
+				Password: "saved-password",
+			},
+			"tlsnocreds": {
+				URL: "valkeys://public.cache.internal:6380",
+				TLS: true,
+			},
+		},
+	}
+
+	for _, envVar := range []string{"KEYSTAT_TLS", "VALKEY_TLS", "REDIS_TLS"} {
+		t.Run("blocks_"+envVar+"_downgrade_on_tls_profile_with_creds", func(t *testing.T) {
+			env := map[string]string{
+				"PROD_PASS": "secret-prod-pass",
+				envVar:      "false",
+			}
+			lookup := func(k string) (string, bool) {
+				v, ok := env[k]
+				return v, ok
+			}
+			if _, err := ResolveWithLookup(cfg, Overrides{}, lookup); err == nil {
+				t.Fatalf("expected error when %s=false downgrades TLS profile with credentials", envVar)
+			}
+			if _, err := ResolveWithLookup(cfg, Overrides{ProfileName: "tlsflag"}, lookup); err == nil {
+				t.Fatalf("expected error when %s=false downgrades tls:true profile with password", envVar)
+			}
+		})
+	}
+
+	t.Run("allows_explicit_escapes_and_credential_free_profiles", func(t *testing.T) {
+		env := map[string]string{
+			"PROD_PASS":   "secret-prod-pass",
+			"KEYSTAT_TLS": "false",
+		}
+		lookup := func(k string) (string, bool) {
+			v, ok := env[k]
+			return v, ok
+		}
+
+		// AllowCleartextAuth explicitly permits the downgrade.
+		resAllow, err := ResolveWithLookup(cfg, Overrides{AllowCleartextAuth: true}, lookup)
+		if err != nil {
+			t.Fatalf("expected AllowCleartextAuth to succeed, got %v", err)
+		}
+		if resAllow.TLS || resAllow.Password != "secret-prod-pass" {
+			t.Fatalf("unexpected AllowCleartextAuth result: %+v", resAllow)
+		}
+
+		// Explicit CLI --tls=true overrides ambient KEYSTAT_TLS=false.
+		resCLI, err := ResolveWithLookup(cfg, Overrides{HasTLS: true, TLS: true}, lookup)
+		if err != nil {
+			t.Fatalf("expected CLI --tls=true to override KEYSTAT_TLS=false, got %v", err)
+		}
+		if !resCLI.TLS || resCLI.Password != "secret-prod-pass" {
+			t.Fatalf("unexpected CLI --tls=true result: %+v", resCLI)
+		}
+
+		// Explicit non-TLS --url strips profile credentials and succeeds.
+		resURL, err := ResolveWithLookup(cfg, Overrides{URL: "redis://prod.cache.internal:6379"}, lookup)
+		if err != nil {
+			t.Fatalf("expected explicit non-TLS --url to succeed, got %v", err)
+		}
+		if resURL.TLS || resURL.Password != "" {
+			t.Fatalf("expected plaintext URL with stripped credentials, got %+v", resURL)
+		}
+
+		// Profile without credentials allows env TLS override.
+		resNoCreds, err := ResolveWithLookup(cfg, Overrides{ProfileName: "tlsnocreds"}, lookup)
+		if err != nil {
+			t.Fatalf("expected credential-free TLS profile to allow KEYSTAT_TLS=false, got %v", err)
+		}
+		if resNoCreds.TLS {
+			t.Fatalf("expected TLS=false for credential-free profile, got %+v", resNoCreds)
+		}
+	})
+}

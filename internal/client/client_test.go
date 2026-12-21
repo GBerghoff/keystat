@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -173,7 +174,15 @@ func TestCheckCommand(t *testing.T) {
 		{"LATENCY", "LATEST"},
 		{"XINFO", "GROUPS", "s"},
 		{"XINFO", "STREAM", "s"},
+		{"XINFO", "STREAM", "FULL"},
+		{"XINFO", "STREAM", "s", "FULL"},
 		{"XINFO", "STREAM", "s", "FULL", "COUNT", "10"},
+		{"CLUSTER", "GETKEYSINSLOT", "100", "25"},
+		{"SRANDMEMBER", "myset", "10"},
+		{"SRANDMEMBER", "myset", "-10"},
+		{"HRANDFIELD", "myhash", "-5", "WITHVALUES"},
+		{"ZRANDMEMBER", "myzset", "50", "WITHSCORES"},
+		{"FT.AGGREGATE", "idx", "*", "LOAD", "1", "@name"},
 		{"SENTINEL", "GET-MASTER-ADDR-BY-NAME", "mymaster"},
 		{"COMMAND", "COUNT"},
 		{"COMMAND", "INFO", "GET"},
@@ -194,7 +203,21 @@ func TestCheckCommand(t *testing.T) {
 		{"LCS", "k1", "k2"},
 		{"DUMP", "k1"},
 		{"XREAD", "BLOCK", "1000", "STREAMS", "s", "$"},
-		{"XINFO", "STREAM", "s", "FULL"},
+		{"XINFO", "STREAM", "s", "FULL", "COUNT", "0"},
+		{"XINFO", "STREAM", "s", "FULL", "COUNT", "-5"},
+		{"XINFO", "STREAM", "s", "FULL", "COUNT", "5000"},
+		{"XINFO", "STREAM", "s", "FULL", "COUNT"},
+		{"FT.AGGREGATE", "idx", "*", "WITHCURSOR", "COUNT", "10"},
+		{"FUNCTION", "DUMP"},
+		{"SINTER", "s1", "s2"},
+		{"SUNION", "s1", "s2"},
+		{"SDIFF", "s1", "s2"},
+		{"CLUSTER", "GETKEYSINSLOT", "100", "0"},
+		{"CLUSTER", "GETKEYSINSLOT", "100", "5000"},
+		{"SRANDMEMBER", "myset", "-100000000"},
+		{"SRANDMEMBER", "myset", "5000"},
+		{"HRANDFIELD", "myhash", "-5000"},
+		{"ZRANDMEMBER", "myzset", "50000"},
 		{"COMMAND"},
 		{"CONFIG"},
 		{"CONFIG", "SET", "maxmemory", "0"},
@@ -2783,6 +2806,249 @@ func TestInfoFieldsRestrictedClusterSlotsAndTopologyCollectors(t *testing.T) {
 		_, capWarns, err := cStream.StreamsWithTopology(ctx, capTopo, "rare:*", 10)
 		if err != nil || len(capWarns) == 0 || !strings.Contains(capWarns[0], "reached 500 SCAN pages") {
 			t.Fatalf("expected stream scan iter cap warning, got warns=%v err=%v", capWarns, err)
+		}
+	})
+}
+
+func TestPeerTimeoutSlotsHostnameSSRFAndPoolHardening(t *testing.T) {
+	t.Run("peerProbeTimeout_bounds_dial_duration", func(t *testing.T) {
+		if got := peerProbeTimeout(5*time.Second, 2*time.Millisecond); got != 350*time.Millisecond {
+			t.Fatalf("2ms seedRTT peerProbeTimeout = %v, want 350ms", got)
+		}
+		if got := peerProbeTimeout(5*time.Second, 0); got != 500*time.Millisecond {
+			t.Fatalf("0ms seedRTT peerProbeTimeout = %v, want 500ms", got)
+		}
+		if got := peerProbeTimeout(5*time.Second, 80*time.Millisecond); got != 480*time.Millisecond {
+			t.Fatalf("80ms seedRTT peerProbeTimeout = %v, want 480ms", got)
+		}
+		if got := peerProbeTimeout(5*time.Second, 150*time.Millisecond); got != 1200*time.Millisecond {
+			t.Fatalf("150ms seedRTT peerProbeTimeout = %v, want 1200ms", got)
+		}
+		if got := peerProbeTimeout(5*time.Second, 250*time.Millisecond); got != 1500*time.Millisecond {
+			t.Fatalf("250ms seedRTT peerProbeTimeout = %v, want 1500ms", got)
+		}
+		if got := peerProbeTimeout(200*time.Millisecond, 10*time.Millisecond); got != 200*time.Millisecond {
+			t.Fatalf("baseTimeout cap = %v, want 200ms", got)
+		}
+	})
+
+	t.Run("cluster_slots_hostname_metadata_resp2_and_resp3", func(t *testing.T) {
+		resp2Slots := resp.Value{
+			Kind: resp.KindArray,
+			Elems: []resp.Value{
+				{
+					Kind: resp.KindArray,
+					Elems: []resp.Value{
+						{Kind: resp.KindInt, Int: 0},
+						{Kind: resp.KindInt, Int: 8191},
+						{
+							Kind: resp.KindArray,
+							Elems: []resp.Value{
+								{Kind: resp.KindBulkString, Bytes: []byte("10.0.0.1")},
+								{Kind: resp.KindInt, Int: 6379},
+								{Kind: resp.KindBulkString, Bytes: []byte("id-p0")},
+								{
+									Kind: resp.KindArray,
+									Elems: []resp.Value{
+										{Kind: resp.KindBulkString, Bytes: []byte("hostname")},
+										{Kind: resp.KindBulkString, Bytes: []byte("shard0.cache.amazonaws.com")},
+									},
+								},
+							},
+						},
+						{
+							Kind: resp.KindArray,
+							Elems: []resp.Value{
+								{Kind: resp.KindBulkString, Bytes: []byte("")},
+								{Kind: resp.KindInt, Int: 6379},
+								{Kind: resp.KindBulkString, Bytes: []byte("id-r0")},
+								{
+									Kind: resp.KindMap,
+									KV: []resp.KeyValue{
+										{
+											Key: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("hostname")},
+											Val: resp.Value{Kind: resp.KindBulkString, Bytes: []byte("replica0.cache.amazonaws.com")},
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		tlsNodes := parseClusterSlots(resp2Slots, true)
+		if len(tlsNodes) != 2 {
+			t.Fatalf("expected 2 nodes from CLUSTER SLOTS, got %+v", tlsNodes)
+		}
+		if tlsNodes[0].Addr != "shard0.cache.amazonaws.com:6379" || tlsNodes[1].Addr != "replica0.cache.amazonaws.com:6379" {
+			t.Fatalf("TLS should prefer metadata hostname, got %+v", tlsNodes)
+		}
+
+		plainNodes := parseClusterSlots(resp2Slots, false)
+		if len(plainNodes) != 2 {
+			t.Fatalf("expected 2 nodes (plain), got %+v", plainNodes)
+		}
+		if plainNodes[0].Addr != "10.0.0.1:6379" || plainNodes[1].Addr != "replica0.cache.amazonaws.com:6379" {
+			t.Fatalf("plain should keep IP when present and use hostname when IP is empty, got %+v", plainNodes)
+		}
+	})
+
+	t.Run("peer_ip_zone_ssrf_and_cross_domain_tls_guards", func(t *testing.T) {
+		mustBlock := []struct {
+			ip       string
+			seedZone addrZone
+		}{
+			{"0.0.0.0", zoneLoopback},
+			{"::", zoneLoopback},
+			{"224.0.0.1", zonePrivate},
+			{"169.254.169.254", zonePrivate},
+			{"169.254.169.254", zoneLoopback},
+			{"127.0.0.1", zonePublic},
+			{"127.0.0.1", zonePrivate},
+			{"::1", zonePublic},
+			{"::ffff:127.0.0.1", zonePublic},
+			{"10.0.0.5", zonePublic},
+			{"192.168.1.10", zonePublic},
+		}
+		for _, tc := range mustBlock {
+			addr := netip.MustParseAddr(tc.ip)
+			if err := checkPeerIP(addr, tc.seedZone, tc.ip+":6379"); err == nil {
+				t.Errorf("expected checkPeerIP(%s, zone=%d) to be blocked", tc.ip, tc.seedZone)
+			}
+		}
+
+		mustAllow := []struct {
+			ip       string
+			seedZone addrZone
+		}{
+			{"127.0.0.1", zoneLoopback},
+			{"10.0.0.5", zonePrivate},
+			{"172.16.0.9", zonePrivate},
+			{"169.254.1.11", zoneLinkLocal},
+			{"203.0.113.10", zonePublic},
+		}
+		for _, tc := range mustAllow {
+			addr := netip.MustParseAddr(tc.ip)
+			if err := checkPeerIP(addr, tc.seedZone, tc.ip+":6379"); err != nil {
+				t.Errorf("expected checkPeerIP(%s, zone=%d) to be allowed, got %v", tc.ip, tc.seedZone, err)
+			}
+		}
+
+		cTLS, err := New(&config.ResolvedTarget{
+			Addr:       "clustercfg.prod.abc123.use1.cache.amazonaws.com:6379",
+			ServerName: "clustercfg.prod.abc123.use1.cache.amazonaws.com",
+			TLS:        true,
+			Password:   "prod-secret",
+		})
+		if err != nil {
+			t.Fatalf("New TLS client: %v", err)
+		}
+		if err := cTLS.validatePeerTLSHost("prod-0001-001.abc123.use1.cache.amazonaws.com:6379"); err != nil {
+			t.Fatalf("same-domain ElastiCache peer should be allowed, got %v", err)
+		}
+		if err := cTLS.validatePeerTLSHost("evil.attacker.com:6379"); err == nil {
+			t.Fatal("expected cross-domain TLS redirect to be blocked when password is set")
+		}
+		if !hostsShareParentDomain("shard1.redis.cache.windows.net", "mycache.redis.cache.windows.net") {
+			t.Fatal("expected Azure Redis Cache sibling hostnames to share parent domain")
+		}
+		if hostsShareParentDomain("evil.com", "cache.example.com") {
+			t.Fatal("single-label TLD must not satisfy shared parent domain")
+		}
+	})
+
+	t.Run("conn_state_mutating_and_poisoned_pool_guard", func(t *testing.T) {
+		for _, cmd := range [][]string{
+			{"MONITOR"},
+			{"WATCH", "k1"},
+			{"UNWATCH"},
+			{"SYNC"},
+			{"PSYNC", "?", "-1"},
+			{"REPLCONF", "listening-port", "6379"},
+		} {
+			if !isConnStateMutating(cmd) {
+				t.Errorf("expected %v to be marked connection-state mutating", cmd)
+			}
+		}
+
+		srv := startMockServer(t, nil, func(args []string) string { return "+PONG\r\n" })
+		c, _ := New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		pc, err := c.dialConn(context.Background(), srv.addr())
+		if err != nil {
+			t.Fatalf("dialConn: %v", err)
+		}
+		pc.poisoned = true
+		c.finishConn(srv.addr(), pc, false)
+		c.mu.Lock()
+		pooled := len(c.pools[srv.addr()])
+		c.mu.Unlock()
+		if pooled != 0 {
+			t.Fatalf("poisoned connection must not be returned to idle pool, got %d", pooled)
+		}
+	})
+
+	t.Run("restricted_proxy_errors_and_resilient_multishard_collectors", func(t *testing.T) {
+		for _, msg := range []string{
+			"-ERR command unsupported by proxy",
+			"-ERR proxy does not support CLUSTER SLOTS",
+			"-ERR forbidden operation",
+			"-ERR admin command disabled",
+		} {
+			if !isCommandRestricted(errors.New(msg)) {
+				t.Errorf("expected %q to be recognized as restricted", msg)
+			}
+		}
+
+		healthy := startMockServer(t, nil, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "SLOWLOG":
+				return arr(arr(":1\r\n", ":1700000000\r\n", ":12000\r\n", strArr("GET", "k1")))
+			case "LATENCY":
+				return arr(arr(bulk("command"), ":1700000000\r\n", ":25\r\n", ":40\r\n"))
+			case "CLIENT":
+				return bulk("id=1 addr=10.0.0.1:1000 omem=512\n")
+			default:
+				return "+OK\r\n"
+			}
+		})
+		broken := startMockServer(t, nil, func(args []string) string {
+			return "-ERR simulated shard failure\r\n"
+		})
+
+		topo := &Topology{
+			Mode: "cluster",
+			Nodes: []NodeSnapshot{
+				{Addr: healthy.addr(), Role: "primary", ShardIndex: 0},
+				{Addr: broken.addr(), Role: "primary", ShardIndex: 1},
+			},
+		}
+		c, _ := New(&config.ResolvedTarget{Addr: healthy.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+		ctx := context.Background()
+
+		sl, err := c.SlowlogWithTopology(ctx, topo, 10)
+		if err != nil || len(sl) != 1 {
+			t.Fatalf("expected healthy shard slowlog despite 1 failing shard, got len=%d err=%v", len(sl), err)
+		}
+		lat, err := c.LatencyEventsWithTopology(ctx, topo)
+		if err != nil || len(lat) != 1 {
+			t.Fatalf("expected healthy shard latency despite 1 failing shard, got len=%d err=%v", len(lat), err)
+		}
+		cl, err := c.ClientsWithTopology(ctx, topo, 10)
+		if err != nil || len(cl) != 1 {
+			t.Fatalf("expected healthy shard clients despite 1 failing shard, got len=%d err=%v", len(cl), err)
+		}
+
+		allBrokenTopo := &Topology{
+			Mode:  "cluster",
+			Nodes: []NodeSnapshot{{Addr: broken.addr(), Role: "primary", ShardIndex: 0}},
+		}
+		if _, err := c.SlowlogWithTopology(ctx, allBrokenTopo, 10); err == nil {
+			t.Fatal("expected error when all queried shards fail")
 		}
 	})
 }

@@ -9,6 +9,12 @@ import (
 	"github.com/GBerghoff/keystat/internal/redact"
 )
 
+const (
+	maxXInfoFullCount = 1000
+	maxRandCount      = 1000
+	maxSlotKeysCount  = 1000
+)
+
 var safeSingleWordCommands = map[string]bool{
 	"PING":             true,
 	"ECHO":             true,
@@ -53,10 +59,7 @@ var safeSingleWordCommands = map[string]bool{
 	"SMISMEMBER":       true,
 	"SRANDMEMBER":      true,
 	"SMEMBERS":         true,
-	"SINTER":           true,
 	"SINTERCARD":       true,
-	"SUNION":           true,
-	"SDIFF":            true,
 	"SSCAN":            true,
 	"ZCARD":            true,
 	"ZRANGE":           true,
@@ -173,7 +176,6 @@ var safeSubcommands = map[string]map[string]bool{
 	"FUNCTION": {
 		"LIST":  true,
 		"STATS": true,
-		"DUMP":  true,
 	},
 	"SCRIPT": {
 		"EXISTS": true,
@@ -247,12 +249,18 @@ func CheckCommand(args []string, allowWrite bool) error {
 			"DUMP is blocked in read-only mode because synchronous RDB serialization of large values can stall the main thread; pass --allow-write to run DUMP",
 			nil,
 		)
+	case "SINTER", "SUNION", "SDIFF":
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("%s is blocked in read-only mode because unbounded multi-set joins can stall the event loop and spike memory; use SINTERCARD with LIMIT or pass --allow-write", cmd),
+			nil,
+		)
 	case "XREAD":
 		return checkXRead(args)
 	}
 
 	if safeSingleWordCommands[cmd] {
-		return nil
+		return checkSafeSingleWordArgs(cmd, args)
 	}
 	if allowedSubs, ok := safeSubcommands[cmd]; ok {
 		return checkSubcommand(cmd, args, allowedSubs)
@@ -263,6 +271,33 @@ func CheckCommand(args []string, allowWrite bool) error {
 		fmt.Sprintf("command %q is not in the read-only [RO] allowlist; check spelling or pass --allow-write to execute mutating/custom commands", redact.SanitizeInline(cmd)),
 		nil,
 	)
+}
+
+func checkSafeSingleWordArgs(cmd string, args []string) error {
+	switch cmd {
+	case "FT.AGGREGATE":
+		for _, a := range args[1:] {
+			if strings.EqualFold(strings.TrimSpace(a), "WITHCURSOR") {
+				return exitcode.New(
+					exitcode.BadRequest,
+					"FT.AGGREGATE WITHCURSOR is blocked in read-only mode because it allocates server-side cursor state; omit WITHCURSOR or pass --allow-write",
+					nil,
+				)
+			}
+		}
+	case "SRANDMEMBER", "HRANDFIELD", "ZRANDMEMBER":
+		if len(args) >= 3 {
+			n, err := strconv.ParseInt(strings.TrimSpace(args[2]), 10, 64)
+			if err != nil || n < -maxRandCount || n > maxRandCount {
+				return exitcode.New(
+					exitcode.BadRequest,
+					fmt.Sprintf("%s count must be between -%d and %d in read-only mode to prevent response amplification; pass --allow-write to override", cmd, maxRandCount, maxRandCount),
+					nil,
+				)
+			}
+		}
+	}
+	return nil
 }
 
 func checkXRead(args []string) error {
@@ -323,22 +358,62 @@ func checkSafeSubcommandArgs(cmd, sub string, args []string) error {
 		}
 	}
 	if cmd == "XINFO" && sub == "STREAM" {
-		var hasFull, hasCount bool
-		for _, a := range args[2:] {
-			tok := strings.TrimSpace(a)
-			if strings.EqualFold(tok, "FULL") {
-				hasFull = true
-			} else if strings.EqualFold(tok, "COUNT") {
-				hasCount = true
+		return checkXInfoStreamArgs(args)
+	}
+	if cmd == "CLUSTER" && sub == "GETKEYSINSLOT" {
+		return checkClusterGetKeysInSlotArgs(args)
+	}
+	return nil
+}
+
+func checkXInfoStreamArgs(args []string) error {
+	if len(args) <= 3 {
+		return nil
+	}
+	hasFull := false
+	for i := 3; i < len(args); i++ {
+		tok := strings.TrimSpace(args[i])
+		if strings.EqualFold(tok, "FULL") {
+			hasFull = true
+			continue
+		}
+		if hasFull && strings.EqualFold(tok, "COUNT") {
+			if i+1 >= len(args) {
+				return exitcode.New(
+					exitcode.BadRequest,
+					fmt.Sprintf("XINFO STREAM ... FULL COUNT requires a value between 1 and %d in read-only mode (or pass --allow-write)", maxXInfoFullCount),
+					nil,
+				)
 			}
+			n, err := strconv.Atoi(strings.TrimSpace(args[i+1]))
+			if err != nil || n <= 0 || n > maxXInfoFullCount {
+				return exitcode.New(
+					exitcode.BadRequest,
+					fmt.Sprintf("XINFO STREAM ... FULL COUNT %s is blocked in read-only mode (COUNT 0 dumps the entire stream and all PELs); use COUNT 1..%d or pass --allow-write", redact.SanitizeInline(args[i+1]), maxXInfoFullCount),
+					nil,
+				)
+			}
+			i++
 		}
-		if hasFull && !hasCount {
-			return exitcode.New(
-				exitcode.BadRequest,
-				"XINFO STREAM ... FULL without COUNT is blocked in read-only mode because it dumps the entire stream and all PELs synchronously; pass COUNT <n> or --allow-write",
-				nil,
-			)
-		}
+	}
+	return nil
+}
+
+func checkClusterGetKeysInSlotArgs(args []string) error {
+	if len(args) < 4 {
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("CLUSTER GETKEYSINSLOT requires <slot> <count> with count between 1 and %d in read-only mode (or pass --allow-write)", maxSlotKeysCount),
+			nil,
+		)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(args[3]))
+	if err != nil || n < 1 || n > maxSlotKeysCount {
+		return exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("CLUSTER GETKEYSINSLOT count must be between 1 and %d in read-only mode; pass --allow-write to override", maxSlotKeysCount),
+			nil,
+		)
 	}
 	return nil
 }

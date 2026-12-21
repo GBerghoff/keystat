@@ -207,7 +207,7 @@ func (m Model) renderMasthead() (string, string) {
 	default:
 		right1 = st.Dim.Render(formatPollDuration(m.pollMs)) + " "
 	}
-	row1 := composeBarBetween(left1Str, right1, w, row1Surface, st.Color)
+	row1 := composeBarRightPriority(left1Str, right1, w, row1Surface, st.Color)
 
 	// Row 2: 7 workspace tabs (compact when width < 105) + compact telemetry/position
 	compactTabs := w < 105
@@ -337,7 +337,7 @@ func (m Model) renderFooter() string {
 	availRight := max(0, w-lipgloss.Width(left)-1)
 	right := m.formatHintsForWidth(hints, availRight)
 	if right == "" {
-		if pinned, ok := m.pinnedHelpHint(hints); ok && w > lipgloss.Width(pinned)+12 {
+		if pinned, _ := m.pinnedFooterHints(hints, max(0, w-12)); pinned != "" {
 			return composeBarRightPriority(left, pinned+" ", w, st.FooterBar, st.Color)
 		}
 	}
@@ -499,13 +499,38 @@ func (m Model) renderHintPair(p [2]string) string {
 	return m.styles.Key.Render(p[0]) + " " + m.styles.Dim.Render(p[1])
 }
 
-func (m Model) pinnedHelpHint(pairs [][2]string) (string, bool) {
+func (m Model) pinnedFooterHints(pairs [][2]string, maxW int) (string, map[string]bool) {
+	if maxW <= 0 {
+		return "", nil
+	}
+	var hasHelp, hasQuit bool
+	var helpPair, quitPair [2]string
 	for _, p := range pairs {
 		if p[0] == "?" && p[1] == "help" {
-			return m.renderHintPair(p), true
+			hasHelp, helpPair = true, p
+		} else if p[0] == "q" && p[1] == "quit" {
+			hasQuit, quitPair = true, p
 		}
 	}
-	return "", false
+	if hasHelp && hasQuit {
+		both := m.renderHintPair(helpPair) + "  " + m.renderHintPair(quitPair)
+		if lipgloss.Width(both) <= maxW {
+			return both, map[string]bool{"?": true, "q": true}
+		}
+	}
+	if hasHelp {
+		h := m.renderHintPair(helpPair)
+		if lipgloss.Width(h) <= maxW {
+			return h, map[string]bool{"?": true}
+		}
+	}
+	if hasQuit {
+		q := m.renderHintPair(quitPair)
+		if lipgloss.Width(q) <= maxW {
+			return q, map[string]bool{"q": true}
+		}
+	}
+	return "", nil
 }
 
 func (m Model) renderRestingFooterLine(pairs [][2]string, width int) string {
@@ -518,13 +543,13 @@ func (m Model) renderRestingFooterLine(pairs [][2]string, width int) string {
 	if lipgloss.Width(full) <= width {
 		return renderSurfaceLine(full, width, st.FooterBar, st.Color)
 	}
-	if pinned, ok := m.pinnedHelpHint(pairs); ok {
+	if pinned, pinnedSet := m.pinnedFooterHints(pairs, max(0, width-2)); pinned != "" {
 		right := pinned + " "
 		availLeft := max(0, width-lipgloss.Width(right)-2)
 		kept := make([]string, 0, len(pairs))
 		used := 1
 		for _, p := range pairs {
-			if p[0] == "?" && p[1] == "help" {
+			if pinnedSet[p[0]] {
 				continue
 			}
 			rendered := m.renderHintPair(p)
@@ -562,19 +587,17 @@ func (m Model) formatHintsForWidth(pairs [][2]string, maxW int) string {
 		return full
 	}
 
-	pinned, hasHelp := m.pinnedHelpHint(pairs)
+	pinned, pinnedSet := m.pinnedFooterHints(pairs, max(0, maxW-1))
+	hasPinned := pinned != ""
 	reserve := 0
-	if hasHelp {
+	if hasPinned {
 		reserve = lipgloss.Width(pinned)
-		if reserve+1 > maxW {
-			return ""
-		}
 	}
 
 	kept := make([]string, 0, len(pairs))
 	used := 1
 	for _, p := range pairs {
-		if hasHelp && p[0] == "?" && p[1] == "help" {
+		if hasPinned && pinnedSet[p[0]] {
 			continue
 		}
 		rendered := m.renderHintPair(p)
@@ -583,17 +606,17 @@ func (m Model) formatHintsForWidth(pairs [][2]string, maxW int) string {
 		if len(kept) > 0 {
 			sepW = 2
 		}
-		extraHelp := 0
-		if hasHelp {
-			extraHelp = 2 + reserve
+		extraPinned := 0
+		if hasPinned {
+			extraPinned = 2 + reserve
 		}
-		if used+sepW+pw+extraHelp > maxW {
+		if used+sepW+pw+extraPinned > maxW {
 			break
 		}
 		kept = append(kept, rendered)
 		used += sepW + pw
 	}
-	if hasHelp {
+	if hasPinned {
 		kept = append(kept, pinned)
 	}
 	if len(kept) == 0 {

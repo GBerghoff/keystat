@@ -390,8 +390,8 @@ func TestCompareRestrictedWarningsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compare restricted: %v", err)
 	}
-	if !rep.Identical || len(rep.Warnings) < 4 {
-		t.Fatalf("expected identical with >=4 warnings, got identical=%v warnings=%v", rep.Identical, rep.Warnings)
+	if !rep.Identical || !rep.Partial || len(rep.Warnings) < 4 {
+		t.Fatalf("expected identical partial report with >=4 warnings, got identical=%v partial=%v warnings=%v", rep.Identical, rep.Partial, rep.Warnings)
 	}
 
 	// Verify maxmemory-policy warning when neither side is noeviction
@@ -554,8 +554,8 @@ func TestCompareOneSidedRestrictedSkipsFakeAbsentDiffs(t *testing.T) {
 	if len(rep.Warnings) < 3 {
 		t.Fatalf("expected warnings for restricted CONFIG/ACL/MODULE, got %v", rep.Warnings)
 	}
-	if len(rep.Diffs) != 0 || !rep.Identical {
-		t.Fatalf("expected 0 fake <absent> diffs when one side restricts commands, got %+v", rep.Diffs)
+	if len(rep.Diffs) != 0 || !rep.Identical || !rep.Partial {
+		t.Fatalf("expected 0 fake <absent> diffs and partial=true when one side restricts commands, got partial=%v diffs=%+v", rep.Partial, rep.Diffs)
 	}
 
 	// Verify buildReport guards directly for modRestricted, cfgRestricted, aclRestricted.
@@ -576,25 +576,162 @@ func TestCompareOneSidedRestrictedSkipsFakeAbsentDiffs(t *testing.T) {
 		resolveScope(Options{}),
 		Options{},
 	)
-	if len(directRep.Diffs) != 0 || !directRep.Identical {
-		t.Fatalf("expected 0 diffs when right side is restricted, got %+v", directRep.Diffs)
+	if len(directRep.Diffs) != 0 || !directRep.Identical || !directRep.Partial {
+		t.Fatalf("expected 0 diffs and partial=true when right side is restricted, got partial=%v diffs=%+v", directRep.Partial, directRep.Diffs)
+	}
+}
+
+func TestACLOrderPreservationAndSelectors(t *testing.T) {
+	t.Run("reordered_command_rules_report_breaking_diff", func(t *testing.T) {
+		leftACLs := []string{
+			"user app on #aaa ~* +@all -@dangerous",
+		}
+		rightACLs := []string{
+			"user app on #aaa ~* -@dangerous +@all",
+		}
+		diffs := diffACLs(leftACLs, rightACLs)
+		d, ok := findDiff(diffs, "acl", "app")
+		if !ok {
+			t.Fatalf("expected ACL diff for reordered rules, got %+v", diffs)
+		}
+		if d.Severity != SeverityBreaking {
+			t.Fatalf("reordered ACL rule severity = %s, want %s", d.Severity, SeverityBreaking)
+		}
+		if !strings.Contains(d.Left, "+@all -@dangerous") || !strings.Contains(d.Right, "-@dangerous +@all") {
+			t.Fatalf("expected rendered ACLs to preserve rule order, got left=%q right=%q", d.Left, d.Right)
+		}
+	})
+
+	t.Run("parenthesized_selectors_and_password_markers", func(t *testing.T) {
+		sha := strings.Repeat("ab", 32)
+		leftACLs := []string{
+			"user app on #" + sha + " !" + sha + " ~app:* +@read ( +GET  ~pub:* )",
+		}
+		rightACLs := []string{
+			"user app on >secretpass ~app:* +@read (+GET ~pub:*)",
+		}
+		if diffs := diffACLs(leftACLs, rightACLs); len(diffs) != 0 {
+			t.Fatalf("expected identical normalized selector ACLs, got %+v", diffs)
+		}
+
+		changedSelector := []string{
+			"user app on >secretpass ~app:* +@read (+SET ~pub:*)",
+		}
+		diffs := diffACLs(leftACLs, changedSelector)
+		d, ok := findDiff(diffs, "acl", "app")
+		if !ok {
+			t.Fatalf("expected ACL diff when selector sub-rule changes, got %+v", diffs)
+		}
+		if !strings.Contains(d.Left, "(+GET ~pub:*)") || !strings.Contains(d.Right, "(+SET ~pub:*)") {
+			t.Fatalf("expected selector group preserved intact, got left=%q right=%q", d.Left, d.Right)
+		}
+	})
+
+	t.Run("status_flags_and_password_order_remain_normalized", func(t *testing.T) {
+		leftACLs := []string{
+			"user default on nopass sanitize-payload ~* &* +@all",
+			"user service on #hash1 #hash2 ~svc:* &events:* +@read -@write +get",
+		}
+		rightACLs := []string{
+			"user default on sanitize-payload nopass ~* &* +@all",
+			"user service on >plain ~svc:* &events:* +@read -@write +get",
+		}
+		if diffs := diffACLs(leftACLs, rightACLs); len(diffs) != 0 {
+			t.Fatalf("expected 0 diffs for identical ordered rules with different status/password order, got %+v", diffs)
+		}
+	})
+}
+
+func TestCompareRestrictedConfigInfoFallback(t *testing.T) {
+	leftSrv := startMockServer(t, func(args []string) string {
+		switch strings.ToUpper(args[0]) {
+		case "PING":
+			return "+PONG\r\n"
+		case "INFO":
+			return bulk(strings.Join([]string{
+				"valkey_version:8.0.2",
+				"redis_mode:standalone",
+				"role:master",
+				"maxmemory:1073741824",
+				"maxmemory_policy:allkeys-lru",
+				"hz:10",
+				"tcp_backlog:511",
+			}, "\r\n"))
+		case "CONFIG", "ACL":
+			return "-NOPERM command disabled\r\n"
+		case "MODULE":
+			return arr()
+		default:
+			return "+OK\r\n"
+		}
+	})
+
+	rightSrv := startMockServer(t, func(args []string) string {
+		switch strings.ToUpper(args[0]) {
+		case "PING":
+			return "+PONG\r\n"
+		case "INFO":
+			return bulk(strings.Join([]string{
+				"valkey_version:8.0.2",
+				"redis_mode:standalone",
+				"role:master",
+				"maxmemory:2147483648",
+				"maxmemory_policy:noeviction",
+				"hz:20",
+				"tcp_backlog:511",
+			}, "\r\n"))
+		case "CONFIG", "ACL":
+			return "-NOPERM command disabled\r\n"
+		case "MODULE":
+			return arr()
+		default:
+			return "+OK\r\n"
+		}
+	})
+
+	lc, _ := client.New(&config.ResolvedTarget{Addr: leftSrv.addr(), Timeout: 2 * time.Second})
+	rc, _ := client.New(&config.ResolvedTarget{Addr: rightSrv.addr(), Timeout: 2 * time.Second})
+	defer func() { _ = lc.Close() }()
+	defer func() { _ = rc.Close() }()
+
+	rep, err := Compare(context.Background(), lc, rc, "staging", "prod", Options{})
+	if err != nil {
+		t.Fatalf("Compare restricted INFO fallback: %v", err)
+	}
+	if !rep.Partial {
+		t.Fatalf("expected Partial=true when CONFIG GET and ACL LIST are restricted")
+	}
+	if rep.Identical || rep.ExitCode != exitcode.Warning {
+		t.Fatalf("expected non-identical report from INFO fallback, got identical=%v exit=%d diffs=%+v", rep.Identical, rep.ExitCode, rep.Diffs)
+	}
+	if d, ok := findDiff(rep.Diffs, "config", "maxmemory-policy"); !ok || d.Severity != SeverityBreaking {
+		t.Fatalf("expected breaking maxmemory-policy diff via INFO fallback, got %+v ok=%v", d, ok)
+	}
+	if d, ok := findDiff(rep.Diffs, "config", "maxmemory"); !ok || d.Severity != SeverityWarning {
+		t.Fatalf("expected warning maxmemory diff via INFO fallback, got %+v ok=%v", d, ok)
+	}
+	if d, ok := findDiff(rep.Diffs, "config", "hz"); !ok || d.Severity != SeverityWarning {
+		t.Fatalf("expected warning hz diff via INFO fallback, got %+v ok=%v", d, ok)
+	}
+	if rep.UnchangedConfigs != 1 {
+		t.Fatalf("expected UnchangedConfigs=1 (tcp-backlog), got %d", rep.UnchangedConfigs)
 	}
 }
 
 func TestNormalizeACLRuleTokenOrderAndIgnoredConfigs(t *testing.T) {
-	// Redis 6/7 vs Valkey 8/9 token ordering must produce zero ACL diffs.
+	// Status flags and password formats normalize cleanly while permission order is preserved.
 	leftACLs := []string{
 		"user default on nopass sanitize-payload ~* &* +@all",
 		"user service on #hash1 ~svc:* &events:* +@read -@write +get",
 		"user resetter off resetpass ~tmp:* -@all +ping",
 	}
 	rightACLs := []string{
-		"user default on sanitize-payload nopass +@all &* ~*",
-		"user service on #hash2 +get -@write +@read &events:* ~svc:*",
-		"user resetter off resetpass +ping -@all ~tmp:*",
+		"user default on sanitize-payload nopass ~* &* +@all",
+		"user service on #hash2 ~svc:* &events:* +@read -@write +get",
+		"user resetter off resetpass ~tmp:* -@all +ping",
 	}
 	if diffs := diffACLs(leftACLs, rightACLs); len(diffs) != 0 {
-		t.Fatalf("expected 0 ACL diffs for reordered tokens, got %+v", diffs)
+		t.Fatalf("expected 0 ACL diffs for matching ordered rules, got %+v", diffs)
 	}
 
 	// Newly added node-local keys must be ignored.
@@ -641,5 +778,17 @@ func TestNormalizeACLRuleTokenOrderAndIgnoredConfigs(t *testing.T) {
 	}
 	if got := majorMinor("8"); got != "8" {
 		t.Fatalf("majorMinor(8)=%q want %q", got, "8")
+	}
+}
+
+func TestACLStatusFlagSanitizePayloadIsInfo(t *testing.T) {
+	left := []string{"user default on nopass ~* &* +@all"}
+	right := []string{"user default on nopass sanitize-payload ~* &* +@all"}
+	diffs := diffACLs(left, right)
+	if len(diffs) != 1 {
+		t.Fatalf("expected 1 ACL status-flag diff, got %+v", diffs)
+	}
+	if diffs[0].Severity != SeverityInfo {
+		t.Fatalf("expected SeverityInfo for sanitize-payload flag delta, got %s (%s)", diffs[0].Severity, diffs[0].Note)
 	}
 }

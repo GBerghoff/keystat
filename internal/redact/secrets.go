@@ -43,14 +43,14 @@ var (
 		"x-amz-security-token", "x-amz-signature", "x-amz-credential",
 	)
 	sensitiveFieldNames = stringSet(
-		"password", "passwd", "pwd", "passphrase", "secret", "client_secret", "api_secret",
+		"password", "passwd", "pass", "pwd", "passphrase", "secret", "client_secret", "api_secret",
 		"app_secret", "webhook_secret", "signing_secret", "jwt_secret", "api_key", "apikey",
 		"stripe_key", "private_key", "secret_key", "access_key", "token", "access_token",
 		"refresh_token", "auth_token", "id_token", "session_token", "bearer_token",
 		"jwt", "jwt_assertion", "authorization", "cookie", "set_cookie", "x_api_key",
 	)
 	sensitiveFieldTailWords = stringSet(
-		"password", "passwd", "pwd", "passphrase", "secret", "apikey", "jwt", "cookie", "authorization",
+		"password", "passwd", "pass", "pwd", "passphrase", "secret", "apikey", "jwt", "cookie", "authorization",
 	)
 	sensitiveKeyPrefixes = stringSet(
 		"api", "stripe", "private", "secret", "access", "signing", "encryption",
@@ -183,16 +183,16 @@ func mightContainSecret(s string) bool {
 	if len(s) < 5 {
 		return false
 	}
-	var hasQuote, hasColon, hasSpace bool
+	var hasQuote, hasColon bool
 	for i := 0; i < len(s); i++ {
-		if checkStructuralSecretTrigger(s, i, &hasQuote, &hasColon, &hasSpace) {
+		if checkStructuralSecretTrigger(s, i, &hasQuote, &hasColon) {
 			return true
 		}
 	}
 	return containsAPIKey(s) || containsJWT(s)
 }
 
-func checkStructuralSecretTrigger(s string, i int, hasQuote, hasColon, hasSpace *bool) bool {
+func checkStructuralSecretTrigger(s string, i int, hasQuote, hasColon *bool) bool {
 	switch s[i] {
 	case '=':
 		return true
@@ -201,14 +201,27 @@ func checkStructuralSecretTrigger(s string, i int, hasQuote, hasColon, hasSpace 
 		return *hasColon
 	case ':':
 		*hasColon = true
-		return *hasQuote || *hasSpace || hasPrefixAt(s, i, "://")
+		return *hasQuote || hasPrefixAt(s, i, "://") || hasAuthHeaderBefore(s, i)
 	case ' ', '\t', '\n', '\r', '\f', '\v':
-		*hasSpace = true
-		return *hasColon || (i >= 6 && strings.EqualFold(s[i-6:i], "Bearer")) || (i >= 5 && s[i-5:i] == "Basic")
+		return (i >= 6 && strings.EqualFold(s[i-6:i], "Bearer")) ||
+			(i >= 5 && s[i-5:i] == "Basic") ||
+			(i >= 6 && strings.EqualFold(s[i-6:i], "ApiKey"))
 	case '-':
 		return i+9 < len(s) && hasPrefixAt(s, i, "-----")
 	}
 	return false
+}
+
+func hasAuthHeaderBefore(s string, colonIdx int) bool {
+	j := colonIdx
+	for j > 0 && isASCIIWhitespace(s[j-1]) {
+		j--
+	}
+	return j >= 13 && strings.EqualFold(s[j-13:j], "Authorization")
+}
+
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v'
 }
 
 // IsSensitiveFieldName reports whether a hash, stream, JSON, or key=value field name

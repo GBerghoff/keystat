@@ -11,10 +11,39 @@ import (
 
 const (
 	noTTLWarnPct        = 95.0
-	noTTLWarnBytes      = 1 << 20 // 1 MiB
+	noTTLWarnBytes      = 1 << 20  // 1 MiB
+	noTTLCritBytes      = 32 << 20 // 32 MiB
+	noTTLCritShareBytes = 16 << 20 // 16 MiB
+	noTTLCritSharePct   = 25.0
 	ttlCliffMinExpiring = 100
 	shortMaxRows        = 5
 )
+
+// NoTTLSeverity classifies a prefix's missing-TTL risk:
+// 0 = normal (< 95% or < 1 MiB), 1 = warning (amber), 2 = critical (red).
+func NoTTLSeverity(noTTLPct float64, estBytes int64, memorySharePct float64) int {
+	if noTTLPct < noTTLWarnPct || estBytes < noTTLWarnBytes {
+		return 0
+	}
+	if estBytes >= noTTLCritBytes || (estBytes >= noTTLCritShareBytes && memorySharePct >= noTTLCritSharePct) {
+		return 2
+	}
+	return 1
+}
+
+func styleNoTTLText(text string, sev int, st ui.Styles, useValueDefault bool) string {
+	switch sev {
+	case 2:
+		return st.Fail.Render(text)
+	case 1:
+		return st.Warn.Render(text)
+	default:
+		if useValueDefault {
+			return st.Value.Render(text)
+		}
+		return text
+	}
+}
 
 // PrefixesText renders a full keyspace prefix report with summary header,
 // aligned prefix table, optional multi-DB breakdown, and warnings.
@@ -76,10 +105,7 @@ func PrefixesShort(rep *model.PrefixReport, st ui.Styles) string {
 	}
 	fmt.Fprintf(&b, "%s %s\n", st.Section.Render("source:"), strings.Join(srcParts, " "))
 
-	noTTLStr := fmt.Sprintf("%.1f%%", rep.NoTTLPct)
-	if rep.NoTTLPct >= noTTLWarnPct && rep.EstTotalBytes >= noTTLWarnBytes {
-		noTTLStr = st.Warn.Render(noTTLStr)
-	}
+	noTTLStr := styleNoTTLText(fmt.Sprintf("%.1f%%", rep.NoTTLPct), NoTTLSeverity(rep.NoTTLPct, rep.EstTotalBytes, 100.0), st, false)
 	if pat := redact.SanitizeInline(strings.TrimSpace(rep.Pattern)); pat != "" {
 		matched := prefixMatchedKeys(rep)
 		fmt.Fprintf(&b, "%s%s  %s%s/%s  %s %s\n",
@@ -109,10 +135,7 @@ func PrefixesShort(rep *model.PrefixReport, st ui.Styles) string {
 		if typ == "" {
 			typ = "-"
 		}
-		pNoTTL := fmt.Sprintf("%.1f%%", p.NoTTLPct)
-		if p.NoTTLPct >= noTTLWarnPct && p.EstBytes >= noTTLWarnBytes {
-			pNoTTL = st.Warn.Render(pNoTTL)
-		}
+		pNoTTL := styleNoTTLText(fmt.Sprintf("%.1f%%", p.NoTTLPct), NoTTLSeverity(p.NoTTLPct, p.EstBytes, p.MemorySharePct), st, false)
 		fmt.Fprintf(&b, "  %s (%s)  %s keys  %s (%.1f%%)  no-ttl %s\n",
 			st.Key.Render(pat),
 			st.Dim.Render(typ),
@@ -141,12 +164,7 @@ func renderPrefixHeader(rep *model.PrefixReport, st ui.Styles) string {
 		line1 = append(line1, st.Accent.Render("[replica]"))
 	}
 
-	noTTL := fmt.Sprintf("%.1f%%", rep.NoTTLPct)
-	if rep.NoTTLPct >= noTTLWarnPct && rep.EstTotalBytes >= noTTLWarnBytes {
-		noTTL = st.Warn.Render(noTTL)
-	} else {
-		noTTL = st.Value.Render(noTTL)
-	}
+	noTTL := styleNoTTLText(fmt.Sprintf("%.1f%%", rep.NoTTLPct), NoTTLSeverity(rep.NoTTLPct, rep.EstTotalBytes, 100.0), st, true)
 
 	var line2 []string
 	if pat := redact.SanitizeInline(strings.TrimSpace(rep.Pattern)); pat != "" {
@@ -280,10 +298,7 @@ func renderPrefixTable(prefixes []model.PrefixStat, st ui.Styles) string {
 			return st.Dim.Render(padded)
 		case 5:
 			p := prefixes[row]
-			if p.NoTTLPct >= noTTLWarnPct && p.EstBytes >= noTTLWarnBytes {
-				return st.Warn.Render(padded)
-			}
-			return st.Value.Render(padded)
+			return styleNoTTLText(padded, NoTTLSeverity(p.NoTTLPct, p.EstBytes, p.MemorySharePct), st, true)
 		case 6:
 			if raw == "-" {
 				return st.Dim.Render(padded)

@@ -73,6 +73,7 @@ type Report struct {
 	Left             EndpointSummary `json:"left"`
 	Right            EndpointSummary `json:"right"`
 	Identical        bool            `json:"identical"`
+	Partial          bool            `json:"partial,omitempty"`
 	Summary          Summary         `json:"summary"`
 	Diffs            []ItemDiff      `json:"diffs"`
 	UnchangedConfigs int             `json:"unchanged_configs"`
@@ -318,8 +319,8 @@ func buildReport(left, right sideData, scope compareScope, opts Options) *Report
 	if scope.topology {
 		diffs = append(diffs, diffTopology(leftSum, rightSum)...)
 	}
-	if scope.configs && !left.cfgRestricted && !right.cfgRestricted && (len(left.cfg) > 0 || len(right.cfg) > 0) {
-		cfgDiffs, unchanged := diffConfigs(left.cfg, right.cfg)
+	if scope.configs {
+		cfgDiffs, unchanged := diffSideConfigs(left, right)
 		diffs = append(diffs, cfgDiffs...)
 		unchangedConfigs = unchanged
 	}
@@ -332,6 +333,10 @@ func buildReport(left, right sideData, scope compareScope, opts Options) *Report
 	if scope.prefixes && left.prefixRep != nil && right.prefixRep != nil {
 		diffs = append(diffs, diffPrefixes(left.label, right.label, left.prefixRep, right.prefixRep)...)
 	}
+
+	partial := (scope.configs && (left.cfgRestricted || right.cfgRestricted)) ||
+		(scope.acls && (left.aclRestricted || right.aclRestricted)) ||
+		(scope.modules && (left.modRestricted || right.modRestricted))
 
 	sortDiffs(diffs)
 
@@ -362,6 +367,7 @@ func buildReport(left, right sideData, scope compareScope, opts Options) *Report
 		Left:             leftSum,
 		Right:            rightSum,
 		Identical:        identical,
+		Partial:          partial,
 		Summary:          summary,
 		Diffs:            diffs,
 		UnchangedConfigs: unchangedConfigs,
@@ -476,6 +482,114 @@ func majorMinor(ver string) string {
 	}
 	minor, _, _ := strings.Cut(rest, ".")
 	return major + "." + minor
+}
+
+func diffSideConfigs(left, right sideData) ([]ItemDiff, int) {
+	if !left.cfgRestricted && !right.cfgRestricted && (len(left.cfg) > 0 || len(right.cfg) > 0) {
+		return diffConfigs(left.cfg, right.cfg)
+	}
+
+	leftMerged := mergeConfigWithInfoFallback(left.cfg, left.topo)
+	rightMerged := mergeConfigWithInfoFallback(right.cfg, right.topo)
+	if len(leftMerged) == 0 || len(rightMerged) == 0 {
+		return nil, 0
+	}
+
+	leftShared := make(map[string]string, min(len(leftMerged), len(rightMerged)))
+	rightShared := make(map[string]string, min(len(leftMerged), len(rightMerged)))
+	for k, lv := range leftMerged {
+		if rv, ok := rightMerged[k]; ok {
+			leftShared[k] = lv
+			rightShared[k] = rv
+		}
+	}
+	if len(leftShared) == 0 {
+		return nil, 0
+	}
+	return diffConfigs(leftShared, rightShared)
+}
+
+func mergeConfigWithInfoFallback(cfg map[string]string, topo *client.Topology) map[string]string {
+	out := synthesizeConfigFromTopology(topo)
+	for k, v := range cfg {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		if nk != "" {
+			out[nk] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+func synthesizeConfigFromTopology(topo *client.Topology) map[string]string {
+	node, ok := primaryNodeForConfigFallback(topo)
+	if !ok {
+		return map[string]string{}
+	}
+	info := node.Info
+	raw := info.Raw
+	out := make(map[string]string, 8)
+
+	if v := strings.TrimSpace(raw["maxmemory"]); v != "" {
+		out["maxmemory"] = v
+	} else if info.MaxMemory > 0 {
+		out["maxmemory"] = strconv.FormatInt(info.MaxMemory, 10)
+	}
+	if p := strings.TrimSpace(info.MaxMemoryPolicy); p != "" {
+		out["maxmemory-policy"] = p
+	}
+	if v := strings.TrimSpace(raw["maxclients"]); v != "" {
+		out["maxclients"] = v
+	} else if info.MaxClients > 0 {
+		out["maxclients"] = strconv.FormatInt(info.MaxClients, 10)
+	}
+	if v := strings.TrimSpace(raw["configured_hz"]); v != "" {
+		out["hz"] = v
+	} else if v := strings.TrimSpace(raw["hz"]); v != "" {
+		out["hz"] = v
+	}
+	if v := strings.TrimSpace(raw["tcp_backlog"]); v != "" {
+		out["tcp-backlog"] = v
+	}
+	if v := strings.TrimSpace(raw["io_threads"]); v != "" {
+		out["io-threads"] = v
+	}
+	if v := strings.TrimSpace(raw["aof_enabled"]); v == "1" {
+		out["appendonly"] = "yes"
+	} else if v == "0" {
+		out["appendonly"] = "no"
+	}
+	if v := strings.TrimSpace(raw["repl_backlog_size"]); v != "" {
+		out["repl-backlog-size"] = v
+	} else if info.ReplBacklogSize > 0 {
+		out["repl-backlog-size"] = strconv.FormatInt(info.ReplBacklogSize, 10)
+	}
+	if v := strings.TrimSpace(raw["cluster_enabled"]); v == "1" {
+		out["cluster-enabled"] = "yes"
+	} else if v == "0" {
+		out["cluster-enabled"] = "no"
+	}
+	return out
+}
+
+func primaryNodeForConfigFallback(topo *client.Topology) (client.NodeSnapshot, bool) {
+	if topo == nil {
+		return client.NodeSnapshot{}, false
+	}
+	var fallback client.NodeSnapshot
+	hasFallback := false
+	for _, n := range topo.Nodes {
+		if n.Err != "" {
+			continue
+		}
+		if n.Role == "primary" {
+			return n, true
+		}
+		if !hasFallback {
+			fallback = n
+			hasFallback = true
+		}
+	}
+	return fallback, hasFallback
 }
 
 func diffConfigs(leftRaw, rightRaw map[string]string) ([]ItemDiff, int) {
@@ -596,7 +710,7 @@ func parseNormalizedACLs(lines []string) map[string]normalizedACL {
 }
 
 func normalizeACLRule(line string) (normalizedACL, bool) {
-	fields := strings.Fields(line)
+	fields := tokenizeACLRule(line)
 	if len(fields) < 2 || !strings.EqualFold(fields[0], "user") {
 		return normalizedACL{}, false
 	}
@@ -610,16 +724,15 @@ func normalizeACLRule(line string) (normalizedACL, bool) {
 			a.enabled = false
 		case tok == "nopass":
 			a.noPass = true
-		case tok == "sanitize-payload" || tok == "resetpass":
+		case tok == "sanitize-payload" || tok == "skip-sanitize-payload" || tok == "resetpass":
 			statusFlags = append(statusFlags, tok)
-		case strings.HasPrefix(tok, "#") || strings.HasPrefix(tok, ">") || strings.HasPrefix(tok, "<"):
+		case isACLPasswordToken(tok):
 			a.hasPass = true
 		default:
 			a.perms = append(a.perms, tok)
 		}
 	}
 	slices.Sort(statusFlags)
-	slices.Sort(a.perms)
 
 	parts := make([]string, 0, len(statusFlags)+len(a.perms)+2)
 	if a.enabled {
@@ -639,6 +752,94 @@ func normalizeACLRule(line string) (normalizedACL, bool) {
 	parts = append(parts, a.perms...)
 	a.rendered = strings.Join(parts, " ")
 	return a, true
+}
+
+func tokenizeACLRule(line string) []string {
+	var tokens []string
+	i := 0
+	for i < len(line) {
+		for i < len(line) && isASCIIWhitespace(line[i]) {
+			i++
+		}
+		if i >= len(line) {
+			break
+		}
+		if line[i] == '(' {
+			end := findSelectorEnd(line, i)
+			inner := strings.Join(strings.Fields(line[i+1:end]), " ")
+			if end < len(line) && line[end] == ')' {
+				tokens = append(tokens, "("+inner+")")
+				i = end + 1
+			} else {
+				tokens = append(tokens, "("+inner)
+				i = end
+			}
+			continue
+		}
+		start := i
+		for i < len(line) && !isASCIIWhitespace(line[i]) && line[i] != '(' {
+			i++
+		}
+		tokens = append(tokens, line[start:i])
+	}
+	return tokens
+}
+
+func findSelectorEnd(line string, openIdx int) int {
+	depth := 0
+	for j := openIdx; j < len(line); j++ {
+		switch line[j] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return len(line)
+}
+
+func isASCIIWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f'
+}
+
+func isACLPasswordToken(tok string) bool {
+	if len(tok) <= 1 {
+		return false
+	}
+	if tok[0] == '#' || tok[0] == '>' || tok[0] == '<' {
+		return true
+	}
+	if tok[0] != '!' {
+		return false
+	}
+	if tok == "!"+redact.RedactedPlaceholder {
+		return true
+	}
+	if len(tok) != 65 {
+		return false
+	}
+	for i := 1; i < len(tok); i++ {
+		c := tok[i]
+		isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+		if !isHex {
+			return false
+		}
+	}
+	return true
+}
+
+func samePermTokenMultiset(left, right []string) bool {
+	if len(left) != len(right) || len(left) == 0 {
+		return false
+	}
+	lc := slices.Clone(left)
+	rc := slices.Clone(right)
+	slices.Sort(lc)
+	slices.Sort(rc)
+	return slices.Equal(lc, rc)
 }
 
 func diffACLs(leftLines, rightLines []string) []ItemDiff {
@@ -700,6 +901,12 @@ func classifyACLDiff(left, right normalizedACL) (Severity, string) {
 	}
 	if left.hasPass != right.hasPass {
 		return SeverityBreaking, "ACL password presence differs"
+	}
+	if slices.Equal(left.perms, right.perms) {
+		return SeverityInfo, "ACL user status or payload-sanitization flags differ"
+	}
+	if samePermTokenMultiset(left.perms, right.perms) {
+		return SeverityBreaking, "ACL rule evaluation order differs (rules are evaluated strictly left-to-right)"
 	}
 	return SeverityWarning, "ACL command or key permissions differ"
 }

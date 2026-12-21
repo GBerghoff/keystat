@@ -184,6 +184,34 @@ func NewBigKeyHeap(topKeysN, defaultCap, maxCap int) *BigKeyHeap {
 	return &BigKeyHeap{inner: NewTopKHeap(capN, worseBigKeyCandidate)}
 }
 
+// WouldAccept reports whether a key of estBytes could enter the top-K heap.
+// Equal-size keys return true so lexicographic tie-breaking can still apply.
+func (h *BigKeyHeap) WouldAccept(estBytes int64) bool {
+	if h == nil || h.inner == nil || h.inner.cap <= 0 {
+		return false
+	}
+	if len(h.inner.items) < h.inner.cap {
+		return true
+	}
+	return estBytes >= h.inner.items[0].EstBytes
+}
+
+// WouldAcceptBytes reports whether rawKey with estBytes would enter the top-K heap,
+// resolving equal-size tie-breaks against the heap root without allocating a string.
+func (h *BigKeyHeap) WouldAcceptBytes(estBytes int64, rawKey []byte) bool {
+	if h == nil || h.inner == nil || h.inner.cap <= 0 {
+		return false
+	}
+	if len(h.inner.items) < h.inner.cap {
+		return true
+	}
+	worst := h.inner.items[0]
+	if estBytes != worst.EstBytes {
+		return estBytes > worst.EstBytes
+	}
+	return string(rawKey) < worst.RawKey
+}
+
 // MaybeAdd considers c for retention in the top-K largest keys.
 func (h *BigKeyHeap) MaybeAdd(c BigKeyCandidate) {
 	if h == nil || h.inner == nil {

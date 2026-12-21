@@ -24,9 +24,12 @@ const (
 type prefixAccum struct {
 	pattern          string
 	topPrefix        string
+	firstType        string
+	firstTypeCount   int
 	types            map[string]int
 	keys             int64
 	bytes            int64
+	minKeyBytes      int64
 	maxKeyBytes      int64
 	noTTLKeys        int64
 	expiringSoonKeys int64
@@ -35,9 +38,34 @@ type prefixAccum struct {
 	idle             *model.IdleReservoir
 }
 
+func (pa *prefixAccum) recordType(redisType string) {
+	if pa.types != nil {
+		pa.types[redisType]++
+		return
+	}
+	if pa.firstType == "" || pa.firstType == redisType {
+		pa.firstType = redisType
+		pa.firstTypeCount++
+		return
+	}
+	pa.types = make(map[string]int, 2)
+	pa.types[pa.firstType] = pa.firstTypeCount
+	pa.types[redisType]++
+}
+
+func (pa *prefixAccum) typeMap() map[string]int {
+	if pa.types != nil {
+		return pa.types
+	}
+	if pa.firstType == "" {
+		return nil
+	}
+	return map[string]int{pa.firstType: pa.firstTypeCount}
+}
+
 type keyMeta struct {
 	db         int
-	rawKey     string
+	rawKey     []byte
 	redisType  string
 	memBytes   int64
 	elements   int64
@@ -56,8 +84,17 @@ type aggregator struct {
 	version         string
 	rdbVersion      int
 	dbs             map[int]*model.DBStat
+	lastDB          int
+	lastDBStat      *model.DBStat
 	prefixes        map[string]*prefixAccum
-	typeCounts      map[string]int
+	patternBuf      []byte
+	stringCount     int
+	hashCount       int
+	listCount       int
+	setCount        int
+	zsetCount       int
+	streamCount     int
+	extraTypes      map[string]int
 	ttlBuckets      model.TTLBuckets
 	topKeys         *model.BigKeyHeap
 	totalDBKeys     int64
@@ -79,7 +116,6 @@ func newAggregator(opts Options, now time.Time) *aggregator {
 		engine:      "redis",
 		dbs:         make(map[int]*model.DBStat),
 		prefixes:    make(map[string]*prefixAccum),
-		typeCounts:  make(map[string]int),
 		topKeys:     model.NewBigKeyHeap(opts.TopKeysN, defaultTopKeys, maxTopKeys),
 	}
 }
@@ -130,14 +166,14 @@ func (a *aggregator) recordKey(km keyMeta) {
 		dbStat.NoTTLKeys++
 	}
 
-	pattern, _ := redact.CollapseKeyPattern(km.rawKey)
-	if a.opts.Pattern != "" && !matchGlob(a.opts.Pattern, km.rawKey) && !matchGlob(a.opts.Pattern, pattern) {
+	a.patternBuf, _ = redact.AppendCollapsedKeyPattern(a.patternBuf[:0], km.rawKey)
+	if a.opts.Pattern != "" && !matchGlob(a.opts.Pattern, string(km.rawKey)) && !matchGlob(a.opts.Pattern, string(a.patternBuf)) {
 		return
 	}
 
 	a.sampledKeys++
 	a.sampledBytes += km.memBytes
-	a.typeCounts[km.redisType]++
+	a.recordTypeCount(km.redisType)
 
 	pttlMs := int64(-1)
 	if hasTTL {
@@ -146,20 +182,25 @@ func (a *aggregator) recordKey(km keyMeta) {
 		a.noTTLKeys++
 	}
 	a.ttlBuckets.Record(pttlMs)
-	a.topKeys.MaybeAdd(model.BigKeyCandidate{
-		RawKey:   km.rawKey,
-		Pattern:  pattern,
-		Type:     km.redisType,
-		DB:       km.db,
-		EstBytes: km.memBytes,
-		Elements: km.elements,
-		PTTLMs:   pttlMs,
-	})
 
-	pa := a.prefixFor(pattern)
+	pa := a.prefixForBytes(a.patternBuf)
+	if a.topKeys.WouldAcceptBytes(km.memBytes, km.rawKey) {
+		a.topKeys.MaybeAdd(model.BigKeyCandidate{
+			RawKey:   string(km.rawKey),
+			Pattern:  pa.pattern,
+			Type:     km.redisType,
+			DB:       km.db,
+			EstBytes: km.memBytes,
+			Elements: km.elements,
+			PTTLMs:   pttlMs,
+		})
+	}
 	pa.keys++
 	pa.bytes += km.memBytes
-	pa.types[km.redisType]++
+	pa.recordType(km.redisType)
+	if km.memBytes > 0 && (pa.minKeyBytes == 0 || km.memBytes < pa.minKeyBytes) {
+		pa.minKeyBytes = km.memBytes
+	}
 	if km.memBytes > pa.maxKeyBytes {
 		pa.maxKeyBytes = km.memBytes
 	}
@@ -178,24 +219,77 @@ func (a *aggregator) recordKey(km keyMeta) {
 }
 
 func (a *aggregator) dbStatFor(db int) *model.DBStat {
+	if a.lastDBStat != nil && a.lastDB == db {
+		return a.lastDBStat
+	}
 	st, ok := a.dbs[db]
 	if !ok {
 		st = &model.DBStat{DB: db}
 		a.dbs[db] = st
 	}
+	a.lastDB = db
+	a.lastDBStat = st
 	return st
 }
 
-func (a *aggregator) prefixFor(pattern string) *prefixAccum {
-	pa, ok := a.prefixes[pattern]
+func (a *aggregator) recordTypeCount(redisType string) {
+	switch redisType {
+	case "string":
+		a.stringCount++
+	case "hash":
+		a.hashCount++
+	case "list":
+		a.listCount++
+	case "set":
+		a.setCount++
+	case "zset":
+		a.zsetCount++
+	case "stream":
+		a.streamCount++
+	default:
+		if a.extraTypes == nil {
+			a.extraTypes = make(map[string]int, 2)
+		}
+		a.extraTypes[redisType]++
+	}
+}
+
+func (a *aggregator) buildTypeCounts() map[string]int {
+	out := make(map[string]int, 6+len(a.extraTypes))
+	if a.stringCount > 0 {
+		out["string"] = a.stringCount
+	}
+	if a.hashCount > 0 {
+		out["hash"] = a.hashCount
+	}
+	if a.listCount > 0 {
+		out["list"] = a.listCount
+	}
+	if a.setCount > 0 {
+		out["set"] = a.setCount
+	}
+	if a.zsetCount > 0 {
+		out["zset"] = a.zsetCount
+	}
+	if a.streamCount > 0 {
+		out["stream"] = a.streamCount
+	}
+	for k, v := range a.extraTypes {
+		out[k] = v
+	}
+	return out
+}
+
+func (a *aggregator) prefixForBytes(pattern []byte) *prefixAccum {
+	pa, ok := a.prefixes[string(pattern)]
 	if !ok {
+		patStr := string(pattern)
 		pa = &prefixAccum{
-			pattern:   pattern,
-			topPrefix: redact.TopPrefix(pattern, 2),
-			types:     make(map[string]int, 2),
+			pattern:   patStr,
+			topPrefix: redact.TopPrefix(patStr, 2),
 			idle:      model.NewIdleReservoir(),
 		}
-		a.prefixes[pattern] = pa
+		a.prefixes[patStr] = pa
 	}
 	return pa
 }
@@ -224,8 +318,8 @@ func (a *aggregator) buildReport(targetName string, elapsed time.Duration) *mode
 			return redact.RedactString(redact.SanitizeInline(s))
 		}, redact.SanitizeInline),
 	}
-	if len(a.typeCounts) > 0 {
-		report.TypeCounts = a.typeCounts
+	if typeCounts := a.buildTypeCounts(); len(typeCounts) > 0 {
+		report.TypeCounts = typeCounts
 	}
 	if a.expiredSkipped > 0 {
 		report.Warnings = append(report.Warnings, formatCountWarning(a.expiredSkipped))
@@ -258,16 +352,18 @@ func (a *aggregator) buildPrefixStats() []model.PrefixStat {
 		if pa.ttlCount > 0 {
 			avgTTL = int64(math.Round(pa.ttlSumSec / float64(pa.ttlCount)))
 		}
+		types := pa.typeMap()
 		all = append(all, model.PrefixStat{
 			Pattern:          pa.pattern,
 			TopPrefix:        pa.topPrefix,
-			DominantType:     model.DominantType(pa.types),
-			Types:            pa.types,
+			DominantType:     model.DominantType(types),
+			Types:            types,
 			SampledKeys:      pa.keys,
 			EstKeys:          pa.keys,
 			SampledBytes:     pa.bytes,
 			EstBytes:         pa.bytes,
 			MemorySharePct:   model.Pct(pa.bytes, a.sampledBytes),
+			MinKeyBytes:      pa.minKeyBytes,
 			MaxKeyBytes:      pa.maxKeyBytes,
 			NoTTLKeys:        pa.noTTLKeys,
 			NoTTLPct:         model.Pct(pa.noTTLKeys, pa.keys),

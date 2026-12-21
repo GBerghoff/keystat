@@ -1909,3 +1909,89 @@ func TestSaveWorkbenchHistoryPreservesSymlink(t *testing.T) {
 		t.Fatalf("unexpected history content in symlink target: %q", string(data))
 	}
 }
+
+func TestProfileSwitchEnvIsolationFilterResetAndPollCancellation(t *testing.T) {
+	srvA := startMockRESPServer(t)
+	srvB := startMockRESPServer(t)
+	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+	err := config.Save(cfgPath, &config.File{
+		ActiveProfile: "staging",
+		Profiles: map[string]config.Profile{
+			"staging": {
+				URL: "valkey://" + srvA.addr,
+			},
+			"prod": {
+				URL:         "valkey://" + srvB.addr,
+				PasswordEnv: "PROD_PROFILE_PASS",
+			},
+			"redispass": {
+				URL:         "valkey://" + srvB.addr,
+				PasswordEnv: "REDIS_PASSWORD",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+
+	// Ambient URL and password env vars must NOT hijack profile switch target or leak wrong password.
+	t.Setenv("REDIS_URL", "redis://127.0.0.1:1")
+	t.Setenv("VALKEY_URL", "valkey://127.0.0.1:2")
+	t.Setenv("KEYSTAT_URL", "valkey://127.0.0.1:3")
+	t.Setenv("REDISCLI_AUTH", "ambient-wrong-auth")
+	t.Setenv("KEYSTAT_PASSWORD", "ambient-wrong-ks")
+	t.Setenv("VALKEY_PASSWORD", "ambient-wrong-vk")
+	t.Setenv("REDIS_PASSWORD", "ambient-redis-pw")
+	t.Setenv("PROD_PROFILE_PASS", "real-prod-secret")
+
+	c := newTestClient(t, srvA.addr, true, "")
+	m := NewModel(c, ui.NewStyles(false), Options{
+		ConfigPath:         cfgPath,
+		ProfileName:        "staging",
+		HistoryPath:        filepath.Join(t.TempDir(), "history.jsonl"),
+		DisableOSClipboard: true,
+	})
+	m.filters[ViewPrefixes] = "stale-prefix-filter"
+	m.filters[ViewClients] = "stale-client-filter"
+	oldPollCtx := m.pollCtx
+
+	m, cmd := m.switchToProfile("prod")
+	if cmd == nil {
+		t.Fatal("expected refresh command after profile switch")
+	}
+	if m.errMsg != "" {
+		t.Fatalf("unexpected profile switch error: %s", m.errMsg)
+	}
+	if m.client == nil || m.client.Target() == nil {
+		t.Fatal("expected resolved client after profile switch")
+	}
+	if m.client.Target().Addr != srvB.addr {
+		t.Fatalf("ambient *_URL hijacked profile switch: got addr %q, want %q", m.client.Target().Addr, srvB.addr)
+	}
+	if m.client.Target().Password != "real-prod-secret" {
+		t.Fatalf("ambient password env hijacked profile password: got %q, want %q", m.client.Target().Password, "real-prod-secret")
+	}
+	if len(m.filters) != 0 {
+		t.Fatalf("expected per-view filters cleared on profile switch, got %+v", m.filters)
+	}
+	select {
+	case <-oldPollCtx.Done():
+	default:
+		t.Fatal("expected previous profile poll context to be cancelled on profile switch")
+	}
+	if m.pollCtx == nil || m.pollCtx.Err() != nil {
+		t.Fatal("expected fresh active poll context after profile switch")
+	}
+
+	// Profile whose password_env explicitly references REDIS_PASSWORD still receives it.
+	m, _ = m.switchToProfile("redispass")
+	if m.errMsg != "" || m.client == nil || m.client.Target() == nil {
+		t.Fatalf("switchToProfile(redispass) failed: %q", m.errMsg)
+	}
+	if m.client.Target().Addr != srvB.addr {
+		t.Fatalf("redispass target addr = %q, want %q", m.client.Target().Addr, srvB.addr)
+	}
+	if m.client.Target().Password != "ambient-redis-pw" {
+		t.Fatalf("expected explicit password_env=REDIS_PASSWORD to resolve, got %q", m.client.Target().Password)
+	}
+}

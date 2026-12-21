@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/GBerghoff/keystat/internal/client"
@@ -323,6 +325,129 @@ func TestPositionalURLsAuthHintsAndProfileFlags(t *testing.T) {
 			if !strings.Contains(docHelp, want) {
 				t.Errorf("doctor --help missing inherited flag %s:\n%s", want, docHelp)
 			}
+		}
+	})
+}
+
+func TestPositionalURLGuardOnPatternAndRDBCommands(t *testing.T) {
+	env := newTestEnv(t)
+
+	for _, args := range [][]string{
+		{"prefixes", "valkey://alice:supersecret@127.0.0.1:6380"},
+		{"hotkeys", "redis://:topsecret@127.0.0.1:6380"},
+		{"streams", "valkeys://bob:pw12345@cache.internal:6379"},
+		{"prefixes", "unix:///tmp/valkey.sock"},
+	} {
+		code, _, errOut := env.run(args...)
+		if code != exitcode.BadRequest {
+			t.Fatalf("expected BadRequest for %v, got code=%d stderr=%q", args, code, errOut)
+		}
+		if !strings.Contains(errOut, "looks like a connection URL") || !strings.Contains(errOut, "pass -u ") || !strings.Contains(errOut, "--pattern") {
+			t.Fatalf("expected actionable URL hint for %v, got stderr=%q", args, errOut)
+		}
+		for _, secret := range []string{"supersecret", "topsecret", "pw12345"} {
+			if strings.Contains(errOut, secret) {
+				t.Fatalf("positional URL error leaked cleartext password %q in %q", secret, errOut)
+			}
+		}
+	}
+
+	// Explicit --pattern allows matching literal URL-like key prefixes when -u sets the target.
+	srv := startStandardMock(t, mockBehavior{})
+	code, _, errOut := env.run("-u", srv.url(), "prefixes", "--pattern", "redis://*", "--short")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("prefixes --pattern 'redis://*' with -u failed: code=%d stderr=%q", code, errOut)
+	}
+
+	// rdb rejects connection URLs with clear offline guidance.
+	code, _, errOut = env.run("rdb", "valkey://127.0.0.1:6379")
+	if code != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for rdb URL arg, got code=%d stderr=%q", code, errOut)
+	}
+	if !strings.Contains(errOut, "offline .rdb/.rdb.gz file or '-' for stdin") || !strings.Contains(errOut, "keystat prefixes -u <url>") {
+		t.Fatalf("unexpected rdb URL error: %q", errOut)
+	}
+
+	// rdb --help documents <file|->, .rdb, .rdb.gz, and stdin.
+	code, helpOut, errOut := env.run("rdb", "--help")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("rdb --help failed: code=%d stderr=%q", code, errOut)
+	}
+	for _, want := range []string{"rdb <file|->", ".rdb", ".rdb.gz", "stdin"} {
+		if !strings.Contains(helpOut, want) {
+			t.Fatalf("rdb --help missing %q:\n%s", want, helpOut)
+		}
+	}
+
+	// rdb '-' streams from stdin.
+	rdbBytes, err := os.ReadFile(writeSyntheticRDB(t))
+	if err != nil {
+		t.Fatalf("read synthetic rdb: %v", err)
+	}
+	env.stdin = string(rdbBytes)
+	code, out, errOut := env.run("rdb", "-")
+	if code != exitcode.OK || errOut != "" {
+		t.Fatalf("rdb - from stdin failed: code=%d stderr=%q out=%q", code, errOut, out)
+	}
+	var rdbRep model.PrefixReport
+	if err := json.Unmarshal([]byte(out), &rdbRep); err != nil || rdbRep.TotalDBKeys != 2 || rdbRep.Target != "stdin" {
+		t.Fatalf("unexpected rdb stdin report: err=%v rep=%+v", err, rdbRep)
+	}
+}
+
+func TestSlowlogSinglePassTopologyAndDiffTLSEnvIsolation(t *testing.T) {
+	t.Run("slowlog_discovers_topology_once", func(t *testing.T) {
+		var infoCalls atomic.Int32
+		srv := startMockServer(t, func(args []string, authed *bool) string {
+			cmd := strings.ToUpper(args[0])
+			switch cmd {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				infoCalls.Add(1)
+				return bulk("valkey_version:8.0.2\r\nredis_mode:standalone\r\nrole:master\r\n")
+			case "SLOWLOG":
+				return arr(arr(":1\r\n", ":1700000000\r\n", ":12000\r\n", strArr("GET", "k1"), bulk("127.0.0.1:44444"), bulk("app")))
+			case "LATENCY":
+				return arr(arr(bulk("command"), ":1700000000\r\n", ":10\r\n", ":25\r\n"))
+			default:
+				return "+OK\r\n"
+			}
+		})
+
+		env := newTestEnv(t)
+		code, out, errOut := env.run("-u", srv.url(), "slowlog")
+		if code != exitcode.OK || errOut != "" {
+			t.Fatalf("slowlog failed: code=%d stderr=%q out=%q", code, errOut, out)
+		}
+		if got := infoCalls.Load(); got != 1 {
+			t.Fatalf("expected single DiscoverTopology INFO probe in slowlog, got %d INFO calls", got)
+		}
+	})
+
+	t.Run("diff_strips_ambient_tls_and_insecure_env_vars", func(t *testing.T) {
+		srv := startStandardMock(t, mockBehavior{})
+		env := newTestEnv(t)
+		for _, k := range []string{
+			"KEYSTAT_TLS", "REDIS_TLS", "VALKEY_TLS",
+			"KEYSTAT_INSECURE", "REDIS_INSECURE", "VALKEY_INSECURE",
+		} {
+			env.envMap[k] = "true"
+		}
+		for _, k := range []string{
+			"KEYSTAT_CACERT", "REDIS_CACERT", "VALKEY_CACERT",
+			"KEYSTAT_CERT", "REDIS_CERT", "VALKEY_CERT",
+			"KEYSTAT_KEY", "REDIS_KEY", "VALKEY_KEY",
+		} {
+			env.envMap[k] = "/nonexistent/cert.pem"
+		}
+		for _, k := range []string{"KEYSTAT_SNI", "REDIS_SNI", "VALKEY_SNI"} {
+			env.envMap[k] = "wrong.sni.internal"
+		}
+
+		code, out, errOut := env.run("diff", srv.url(), srv.url())
+		if code != exitcode.OK || errOut != "" {
+			t.Fatalf("diff failed because ambient TLS env leaked onto plaintext ad-hoc URLs: code=%d stderr=%q out=%q", code, errOut, out)
 		}
 	})
 }

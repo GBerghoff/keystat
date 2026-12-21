@@ -47,22 +47,30 @@ func DiffShort(rep *diff.Report, st ui.Styles) string {
 	rightLbl := diffEndpointLabel(rep.Right, "right")
 
 	var identStr string
-	if rep.Identical {
+	switch {
+	case rep.Partial && len(rep.Diffs) == 0:
+		identStr = st.Warn.Render("partial")
+	case rep.Identical:
 		identStr = st.Pass.Render("true")
-	} else if rep.Summary.Breaking > 0 {
+	case rep.Summary.Breaking > 0:
 		identStr = st.Fail.Render("false")
-	} else {
+	default:
 		identStr = st.Warn.Render("false")
+	}
+	partialTag := ""
+	if rep.Partial {
+		partialTag = " " + st.Warn.Render("[PARTIAL]")
 	}
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s vs %s  %s%s  %s%s %s%s %s%s\n",
+	fmt.Fprintf(&b, "%s vs %s  %s%s  %s%s %s%s %s%s%s\n",
 		st.Key.Render(leftLbl),
 		st.Key.Render(rightLbl),
 		st.Dim.Render("identical="), identStr,
 		st.Dim.Render("breaking="), styleDiffCount(rep.Summary.Breaking, diff.SeverityBreaking, st),
 		st.Dim.Render("warning="), styleDiffCount(rep.Summary.Warning, diff.SeverityWarning, st),
 		st.Dim.Render("info="), styleDiffCount(rep.Summary.Info, diff.SeverityInfo, st),
+		partialTag,
 	)
 
 	if len(rep.Diffs) == 0 {
@@ -137,17 +145,28 @@ func formatEndpointLine(side string, ep diff.EndpointSummary, st ui.Styles) stri
 }
 
 func renderDiffSummaryLine(rep *diff.Report, st ui.Styles) string {
+	if rep.Partial && len(rep.Diffs) == 0 {
+		return fmt.Sprintf("%s  %s\n",
+			st.Warn.Render("IDENTICAL (PARTIAL)"),
+			st.Dim.Render(fmt.Sprintf("(unchanged_configs: %d)", rep.UnchangedConfigs)),
+		)
+	}
 	if rep.Identical {
 		return fmt.Sprintf("%s  %s\n",
 			st.Pass.Render("IDENTICAL"),
 			st.Dim.Render(fmt.Sprintf("(unchanged_configs: %d)", rep.UnchangedConfigs)),
 		)
 	}
-	return fmt.Sprintf("%s %s  %s %s  %s %s  %s %s\n",
+	partialTag := ""
+	if rep.Partial {
+		partialTag = "  " + st.Warn.Render("[PARTIAL]")
+	}
+	return fmt.Sprintf("%s %s  %s %s  %s %s  %s %s%s\n",
 		st.Section.Render("breaking:"), styleDiffCount(rep.Summary.Breaking, diff.SeverityBreaking, st),
 		st.Section.Render("warning:"), styleDiffCount(rep.Summary.Warning, diff.SeverityWarning, st),
 		st.Section.Render("info:"), styleDiffCount(rep.Summary.Info, diff.SeverityInfo, st),
 		st.Section.Render("unchanged_configs:"), st.Dim.Render(fmt.Sprintf("%d", rep.UnchangedConfigs)),
+		partialTag,
 	)
 }
 

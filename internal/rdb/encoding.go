@@ -23,6 +23,7 @@ const (
 	readBufSize      = 64 * 1024
 	chunkAllocSize   = 64 * 1024
 	discardChunkSize = 64 * 1024
+	scratchBufSize   = 64
 )
 
 // Length encoding type tags from the top two bits of the leading byte.
@@ -44,12 +45,13 @@ const (
 
 type streamReader struct {
 	br           *bufio.Reader
-	scratch      [16]byte
+	scratch      [scratchBufSize]byte
 	discardSmall [512]byte
 	discardBig   []byte
 	keyBuf       []byte
 	crc          jonesCRC64
 	isValkeyRDB  bool
+	isValkey     bool
 }
 
 func newStreamReader(r io.Reader) *streamReader {
@@ -87,7 +89,18 @@ func (sr *streamReader) readByte(ctx string) (byte, error) {
 }
 
 func (sr *streamReader) readFull(dst []byte, ctx string) error {
-	if _, err := io.ReadFull(sr.br, dst); err != nil {
+	if len(dst) == 0 {
+		return nil
+	}
+	n, err := sr.br.Read(dst)
+	if n == len(dst) {
+		_, _ = sr.crc.Write(dst)
+		return nil
+	}
+	if err != nil {
+		return wrapReadErr(ctx, err)
+	}
+	if _, err := io.ReadFull(sr.br, dst[n:]); err != nil {
 		return wrapReadErr(ctx, err)
 	}
 	_, _ = sr.crc.Write(dst)
@@ -217,16 +230,17 @@ func (sr *streamReader) readBoundedBytes(n uint64, ctx string) ([]byte, error) {
 	return out, nil
 }
 
-// readKeyOrAuxString decodes an RDB key or AUX string object (raw, integer-encoded, or LZF-compressed)
-// capped at maxRDBKeyBytes.
-func (sr *streamReader) readKeyOrAuxString(ctx string) (string, error) {
+// readKeyBytes decodes an RDB key into a reusable scratch buffer when possible
+// (raw or integer-encoded), capped at maxRDBKeyBytes. The returned slice is only
+// valid until the next call to readKeyBytes or readKeyOrAuxString.
+func (sr *streamReader) readKeyBytes(ctx string) ([]byte, error) {
 	length, isEncoded, err := sr.readLength(ctx)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if !isEncoded {
 		if length == 0 {
-			return "", nil
+			return nil, nil
 		}
 		if length <= chunkAllocSize {
 			if cap(sr.keyBuf) < int(length) {
@@ -235,17 +249,26 @@ func (sr *streamReader) readKeyOrAuxString(ctx string) (string, error) {
 			}
 			buf := sr.keyBuf[:length]
 			if err := sr.readFull(buf, ctx); err != nil {
-				return "", err
+				return nil, err
 			}
-			return string(buf), nil
+			return buf, nil
 		}
-		b, err := sr.readBoundedBytes(length, ctx)
-		if err != nil {
-			return "", err
-		}
-		return string(b), nil
+		return sr.readBoundedBytes(length, ctx)
 	}
-	return sr.readEncodedString(length, ctx)
+	return sr.readEncodedBytes(length, ctx)
+}
+
+// readKeyOrAuxString decodes an RDB key or AUX string object (raw, integer-encoded, or LZF-compressed)
+// capped at maxRDBKeyBytes.
+func (sr *streamReader) readKeyOrAuxString(ctx string) (string, error) {
+	b, err := sr.readKeyBytes(ctx)
+	if err != nil {
+		return "", err
+	}
+	if len(b) == 0 {
+		return "", nil
+	}
+	return string(b), nil
 }
 
 func (sr *streamReader) readEncodedInt(encType uint64, ctx string) (int64, error) {
@@ -283,37 +306,34 @@ func (sr *streamReader) readEncodedInt(encType uint64, ctx string) (int64, error
 	}
 }
 
-func (sr *streamReader) readEncodedString(encType uint64, ctx string) (string, error) {
+func (sr *streamReader) readEncodedBytes(encType uint64, ctx string) ([]byte, error) {
 	switch encType {
 	case encInt8, encInt16, encInt32:
 		v, err := sr.readEncodedInt(encType, ctx)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		return strconv.FormatInt(v, 10), nil
+		sr.keyBuf = strconv.AppendInt(sr.keyBuf[:0], v, 10)
+		return sr.keyBuf, nil
 	case encLZF:
 		clen, err := sr.readPlainLength(ctx + " LZF compressed len")
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		ulen, err := sr.readPlainLength(ctx + " LZF uncompressed len")
 		if err != nil {
-			return "", err
+			return nil, err
 		}
 		if ulen > maxRDBKeyBytes {
-			return "", corruptErr("LZF uncompressed length %d exceeds cap %d", ulen, maxRDBKeyBytes)
+			return nil, corruptErr("LZF uncompressed length %d exceeds cap %d", ulen, maxRDBKeyBytes)
 		}
 		compressed, err := sr.readBoundedBytes(clen, ctx+" LZF payload")
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		out, err := decompressLZF(compressed, int(ulen))
-		if err != nil {
-			return "", err
-		}
-		return string(out), nil
+		return decompressLZF(compressed, int(ulen))
 	default:
-		return "", corruptErr("unknown RDB string encoding %d while reading %s", encType, ctx)
+		return nil, corruptErr("unknown RDB string encoding %d while reading %s", encType, ctx)
 	}
 }
 
@@ -398,8 +418,8 @@ func (sr *streamReader) skipLZFPackedString(ctx string, kind packedHeaderKind, h
 		}
 		return int64(ulen), 0, nil
 	}
-	const maxPeekBytes = 32
-	peekN := min(clen, maxPeekBytes)
+	const maxPeekBytes uint64 = 32
+	peekN := min(clen, min(maxPeekBytes, uint64(scratchBufSize)))
 	if err := sr.readFull(sr.scratch[:peekN], ctx+" LZF header"); err != nil {
 		return 0, 0, err
 	}

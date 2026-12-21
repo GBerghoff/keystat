@@ -7,6 +7,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"github.com/GBerghoff/keystat/internal/client"
 	"github.com/GBerghoff/keystat/internal/model"
 	"github.com/GBerghoff/keystat/internal/ui"
 )
@@ -106,5 +107,98 @@ func TestScale50kPrefixesCursorLockAndRenderLatency(t *testing.T) {
 	t.Logf("50k prefixes: %d keypress+View() iterations took %v (avg %v/op)", iters, elapsed, avg)
 	if avg > 15*time.Millisecond {
 		t.Fatalf("average keypress+View() on 50k rows took %v, exceeds 15ms budget", avg)
+	}
+}
+
+func build10kClients() []client.ClientConn {
+	const n = 10_000
+	rows := make([]client.ClientConn, n)
+	for i := range n {
+		rows[i] = client.ClientConn{
+			Node:      "10.0.1.10:6379",
+			ID:        fmt.Sprintf("%d", i+1),
+			Addr:      fmt.Sprintf("10.0.%d.%d:%d", (i/250)%250, i%250, 30000+i),
+			Name:      fmt.Sprintf("svc-%02d", i%40),
+			User:      "app",
+			DB:        i % 4,
+			Cmd:       "get",
+			IdleSec:   int64(i % 600),
+			AgeSec:    int64(3600 + i),
+			QBufBytes: int64((i % 16) * 1024),
+			OMemBytes: int64((n - i) * 512),
+			Flags:     "N",
+		}
+	}
+	return rows
+}
+
+func TestScale10kClientsMemoizationAndCacheInvalidation(t *testing.T) {
+	rows := build10kClients()
+	m := NewModel(nil, ui.NewStyles(true), Options{DisableOSClipboard: true})
+	m.width = 132
+	m.height = 38
+	m.activeView = ViewClients
+	m.clients = rows
+	m.syncTableSelection(ViewClients)
+
+	first, idx1 := m.getFilteredClients()
+	second, idx2 := m.getFilteredClients()
+	if len(first) != len(rows) || len(second) != len(rows) {
+		t.Fatalf("expected %d clients, got %d and %d", len(rows), len(first), len(second))
+	}
+	if &first[0] != &second[0] || len(idx1) != len(rows) || len(idx2) != len(rows) {
+		t.Fatal("expected repeated getFilteredClients calls to reuse cached slice")
+	}
+
+	// Filter change invalidates cache.
+	m.filters[ViewClients] = "svc-07"
+	filtered, _ := m.getFilteredClients()
+	if len(filtered) >= len(rows) || len(filtered) == 0 {
+		t.Fatalf("expected filter change to invalidate client cache, got %d rows", len(filtered))
+	}
+	m.filters[ViewClients] = ""
+
+	// Sort change invalidates cache.
+	ts := m.tableStates[ViewClients]
+	ts.SortDesc = !ts.SortDesc
+	m.tableStates[ViewClients] = ts
+	reversed, _ := m.getFilteredClients()
+	if reversed[0].ID == first[0].ID {
+		t.Fatal("expected sort direction toggle to invalidate client cache")
+	}
+
+	// New backing slice invalidates cache.
+	updated := make([]client.ClientConn, len(rows))
+	copy(updated, rows)
+	updated[0].Name = "renamed-client"
+	m.clients = updated
+	rebuilt, _ := m.getFilteredClients()
+	if &rebuilt[0] == &reversed[0] {
+		t.Fatal("expected replacing m.clients slice to invalidate client cache")
+	}
+
+	// Benchmark 60 navigation keypress + View() cycles on 10k clients.
+	_ = m.View()
+	const iters = 60
+	keys := []tea.KeyPressMsg{
+		keyRune('j'),
+		keyRune('j'),
+		keyRune('k'),
+		keyCode(tea.KeyPgDown),
+		keyCode(tea.KeyPgUp),
+		keyRune('j'),
+	}
+	start := time.Now()
+	for i := range iters {
+		m, _ = sendKey(m, keys[i%len(keys)])
+		v := m.View()
+		if len(v.Content) == 0 {
+			t.Fatal("empty View() output")
+		}
+	}
+	avg := time.Since(start) / iters
+	t.Logf("10k clients: %d keypress+View() iterations avg %v/op", iters, avg)
+	if avg > 15*time.Millisecond {
+		t.Fatalf("average keypress+View() on 10k clients took %v, exceeds 15ms budget", avg)
 	}
 }

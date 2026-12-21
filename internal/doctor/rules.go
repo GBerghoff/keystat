@@ -28,9 +28,12 @@ const (
 	pubsubPatternsWarn = 500
 	pubsubPatternsCrit = 5000
 
-	noEvictOOMRatio     = 0.90
-	defaultMemWarnRatio = 0.80
-	allkeysMemWarnRatio = 0.95
+	noEvictOOMRatio        = 0.90
+	volatileNoTTLWarnRatio = 0.85
+	volatileNoTTLCritRatio = 0.90
+	volatileNoTTLMinKeys   = 100
+	defaultMemWarnRatio    = 0.80
+	allkeysMemWarnRatio    = 0.95
 
 	connWarnRatio = 0.75
 	connCritRatio = 0.90
@@ -150,6 +153,12 @@ func checkSlotMigrations(topo *client.Topology) []Finding {
 	}}
 }
 
+type skewResult struct {
+	addr     string
+	reason   string
+	critical bool
+}
+
 func checkShardSkew(topo *client.Topology) []Finding {
 	if topo.Mode != "cluster" {
 		return nil
@@ -159,34 +168,54 @@ func checkShardSkew(topo *client.Topology) []Finding {
 		return nil
 	}
 
-	mems := make([]int64, len(primaries))
-	keys := make([]int64, len(primaries))
-	ops := make([]int64, len(primaries))
-	for i, p := range primaries {
-		mems[i] = p.Info.UsedMemory
-		keys[i] = p.TotalKeys
-		ops[i] = p.Info.InstantaneousOpsPerSec
-	}
-
-	medMem := medianInt64(mems)
-	medKeys := medianInt64(keys)
-	medOps := medianInt64(ops)
-
 	var reasons []string
 	var hotNodes []string
+	isCrit := false
 
-	if addr, val, ok := findSkewedMax(primaries, func(n client.NodeSnapshot) int64 { return n.Info.UsedMemory }, medMem, skewMinMemBytes); ok {
-		reasons = append(reasons, fmt.Sprintf("memory %.1f MiB vs %.1f MiB median", float64(val)/mib, float64(medMem)/mib))
-		hotNodes = append(hotNodes, addr)
+	appendSkew := func(res skewResult, ok bool) {
+		if !ok {
+			return
+		}
+		reasons = append(reasons, res.reason)
+		hotNodes = append(hotNodes, res.addr)
+		if res.critical {
+			isCrit = true
+		}
 	}
-	if addr, val, ok := findSkewedMax(primaries, func(n client.NodeSnapshot) int64 { return n.TotalKeys }, medKeys, skewMinKeys); ok {
-		reasons = append(reasons, fmt.Sprintf("%d keys vs %d median", val, medKeys))
-		hotNodes = append(hotNodes, addr)
-	}
-	if addr, val, ok := findSkewedMax(primaries, func(n client.NodeSnapshot) int64 { return n.Info.InstantaneousOpsPerSec }, medOps, skewMinOpsPerSec); ok {
-		reasons = append(reasons, fmt.Sprintf("%d ops/s vs %d median", val, medOps))
-		hotNodes = append(hotNodes, addr)
-	}
+
+	appendSkew(evaluateShardMetricSkew(
+		primaries,
+		func(n client.NodeSnapshot) int64 { return n.Info.UsedMemory },
+		skewMinMemBytes,
+		func(best, ref int64, twoShard bool, sharePct float64) string {
+			if twoShard {
+				return fmt.Sprintf("memory %.1f MiB vs %.1f MiB peer (%.1f%% of cluster)", float64(best)/mib, float64(ref)/mib, sharePct)
+			}
+			return fmt.Sprintf("memory %.1f MiB vs %.1f MiB median", float64(best)/mib, float64(ref)/mib)
+		},
+	))
+	appendSkew(evaluateShardMetricSkew(
+		primaries,
+		func(n client.NodeSnapshot) int64 { return n.TotalKeys },
+		skewMinKeys,
+		func(best, ref int64, twoShard bool, sharePct float64) string {
+			if twoShard {
+				return fmt.Sprintf("%d keys vs %d peer (%.1f%% of cluster)", best, ref, sharePct)
+			}
+			return fmt.Sprintf("%d keys vs %d median", best, ref)
+		},
+	))
+	appendSkew(evaluateShardMetricSkew(
+		primaries,
+		func(n client.NodeSnapshot) int64 { return n.Info.InstantaneousOpsPerSec },
+		skewMinOpsPerSec,
+		func(best, ref int64, twoShard bool, sharePct float64) string {
+			if twoShard {
+				return fmt.Sprintf("%d ops/s vs %d peer (%.1f%% of cluster)", best, ref, sharePct)
+			}
+			return fmt.Sprintf("%d ops/s vs %d median", best, ref)
+		},
+	))
 	if slotReason, slotNode := detectSlotAssignmentSkew(topo, primaries); slotReason != "" {
 		reasons = append(reasons, slotReason)
 		hotNodes = append(hotNodes, slotNode)
@@ -195,14 +224,88 @@ func checkShardSkew(topo *client.Topology) []Finding {
 	if len(reasons) == 0 {
 		return nil
 	}
+	sev := SeverityWarning
+	if isCrit {
+		sev = SeverityCritical
+	}
+	expl := fmt.Sprintf("Hottest primary exceeds 2.0x cluster median (%s). This is commonly caused by overusing {hashtag} key pinning, unbalanced slot distribution, or a single giant collection.", strings.Join(reasons, "; "))
+	if len(primaries) == 2 {
+		expl = fmt.Sprintf("Hottest primary holds an outsized share of the 2-shard cluster (%s). This is commonly caused by overusing {hashtag} key pinning, unbalanced slot distribution, or a single giant collection.", strings.Join(reasons, "; "))
+	}
 	return []Finding{{
 		Code:        "SHARD_SKEW",
-		Severity:    SeverityWarning,
+		Severity:    sev,
 		Title:       "Cluster shards are unevenly balanced (hot shard detected)",
-		Explanation: fmt.Sprintf("Hottest primary exceeds 2.0x cluster median (%s). This is commonly caused by overusing {hashtag} key pinning, unbalanced slot distribution, or a single giant collection.", strings.Join(reasons, "; ")),
+		Explanation: expl,
 		Fix:         "Run 'keystat nodes' to inspect per-shard slot/memory distribution and 'keystat prefixes' to identify hot {hashtag} prefixes or oversized keys.",
 		Nodes:       uniqueSorted(hotNodes),
 	}}
+}
+
+func evaluateShardMetricSkew(
+	primaries []client.NodeSnapshot,
+	metric func(client.NodeSnapshot) int64,
+	minVal int64,
+	formatReason func(best, ref int64, twoShard bool, sharePct float64) string,
+) (skewResult, bool) {
+	if len(primaries) < 2 {
+		return skewResult{}, false
+	}
+	if len(primaries) == 2 {
+		return evaluateTwoShardMetricSkew(primaries, metric, minVal, formatReason)
+	}
+
+	vals := make([]int64, len(primaries))
+	var bestAddr string
+	var bestVal int64
+	for i, n := range primaries {
+		v := metric(n)
+		vals[i] = v
+		if v > bestVal {
+			bestVal = v
+			bestAddr = n.Addr
+		}
+	}
+	if bestVal <= minVal {
+		return skewResult{}, false
+	}
+	med := medianInt64(vals)
+	if med == 0 || float64(bestVal) > 2.0*float64(med) {
+		return skewResult{
+			addr:   bestAddr,
+			reason: formatReason(bestVal, med, false, 0),
+		}, true
+	}
+	return skewResult{}, false
+}
+
+func evaluateTwoShardMetricSkew(
+	primaries []client.NodeSnapshot,
+	metric func(client.NodeSnapshot) int64,
+	minVal int64,
+	formatReason func(best, ref int64, twoShard bool, sharePct float64) string,
+) (skewResult, bool) {
+	v0 := metric(primaries[0])
+	v1 := metric(primaries[1])
+	bestAddr := primaries[0].Addr
+	bestVal, otherVal := v0, v1
+	if v1 > v0 {
+		bestAddr = primaries[1].Addr
+		bestVal, otherVal = v1, v0
+	}
+	total := bestVal + otherVal
+	if bestVal <= minVal || total <= minVal {
+		return skewResult{}, false
+	}
+	if bestVal <= 2*otherVal {
+		return skewResult{}, false
+	}
+	sharePct := float64(bestVal) * 100.0 / float64(total)
+	return skewResult{
+		addr:     bestAddr,
+		reason:   formatReason(bestVal, otherVal, true, sharePct),
+		critical: bestVal >= 4*otherVal,
+	}, true
 }
 
 func checkCrossShardConfigDrift(topo *client.Topology) []Finding {
@@ -360,35 +463,22 @@ func isPubSubClient(cc client.ClientConn) bool {
 	return strings.ContainsRune(cc.Flags, 'P') || cc.Sub > 0 || cc.PSub > 0 || cc.SSub > 0
 }
 
-func findSkewedMax(nodes []client.NodeSnapshot, metric func(client.NodeSnapshot) int64, median, minVal int64) (string, int64, bool) {
-	var bestAddr string
-	var bestVal int64
-	for _, n := range nodes {
-		v := metric(n)
-		if v > bestVal {
-			bestVal = v
-			bestAddr = n.Addr
-		}
-	}
-	if bestVal <= minVal {
-		return "", 0, false
-	}
-	if median == 0 || float64(bestVal) > 2.0*float64(median) {
-		return bestAddr, bestVal, true
-	}
-	return "", 0, false
+type memoryPressureState struct {
+	oomNodes         []string
+	volatileCrit     []string
+	volatileWarn     []string
+	volatilePolicy   string
+	volatileMinExpPc float64
+	hasVolatileExp   bool
+	pressureNodes    []string
+	warnEvictNodes   []string
+	infoEvictNodes   []string
+	warnEvicted      int64
+	infoEvicted      int64
 }
 
 func checkMemoryPressure(topo *client.Topology, cfg map[string]string) []Finding {
-	var (
-		oomNodes       []string
-		pressureNodes  []string
-		warnEvictNodes []string
-		infoEvictNodes []string
-		warnEvicted    int64
-		infoEvicted    int64
-	)
-
+	var st memoryPressureState
 	cfgPolicy := strings.ToLower(strings.TrimSpace(cfg["maxmemory-policy"]))
 	hasPrimary := len(reachablePrimaries(topo)) > 0
 
@@ -396,34 +486,78 @@ func checkMemoryPressure(topo *client.Topology, cfg map[string]string) []Finding
 		if n.Err != "" {
 			continue
 		}
-		policy := nodeMaxMemoryPolicy(n, cfgPolicy)
-		var ratio float64
-		if n.Info.MaxMemory > 0 {
-			ratio = float64(n.Info.UsedMemory) / float64(n.Info.MaxMemory)
-		}
+		collectNodeMemoryPressure(&st, n, cfgPolicy, hasPrimary)
+	}
 
-		if n.Info.EvictedKeys > 0 {
-			if strings.HasPrefix(policy, "volatile-") || ratio >= 0.90 {
-				warnEvictNodes = append(warnEvictNodes, n.Addr)
-				warnEvicted += n.Info.EvictedKeys
-			} else {
-				infoEvictNodes = append(infoEvictNodes, n.Addr)
-				infoEvicted += n.Info.EvictedKeys
-			}
-		}
+	return buildMemoryPressureFindings(st)
+}
 
-		if n.Info.MaxMemory <= 0 {
-			continue
-		}
-		isPrimaryOrFallback := n.Role == "primary" || !hasPrimary
-		if isPrimaryOrFallback && ratio >= noEvictOOMRatio && policy == "noeviction" {
-			oomNodes = append(oomNodes, n.Addr)
-		} else if exceedsPressureThreshold(policy, ratio) {
-			pressureNodes = append(pressureNodes, n.Addr)
+func collectNodeMemoryPressure(st *memoryPressureState, n client.NodeSnapshot, cfgPolicy string, hasPrimary bool) {
+	policy := nodeMaxMemoryPolicy(n, cfgPolicy)
+	var ratio float64
+	if n.Info.MaxMemory > 0 {
+		ratio = float64(n.Info.UsedMemory) / float64(n.Info.MaxMemory)
+	}
+
+	if n.Info.EvictedKeys > 0 {
+		if strings.HasPrefix(policy, "volatile-") || ratio >= 0.90 {
+			st.warnEvictNodes = append(st.warnEvictNodes, n.Addr)
+			st.warnEvicted += n.Info.EvictedKeys
+		} else {
+			st.infoEvictNodes = append(st.infoEvictNodes, n.Addr)
+			st.infoEvicted += n.Info.EvictedKeys
 		}
 	}
 
-	return buildMemoryPressureFindings(oomNodes, pressureNodes, warnEvictNodes, infoEvictNodes, warnEvicted, infoEvicted)
+	if n.Info.MaxMemory <= 0 {
+		return
+	}
+	isPrimaryOrFallback := n.Role == "primary" || !hasPrimary
+	if isPrimaryOrFallback && ratio >= noEvictOOMRatio && policy == "noeviction" {
+		st.oomNodes = append(st.oomNodes, n.Addr)
+		return
+	}
+	if isPrimaryOrFallback && isVolatilePolicy(policy) && ratio >= volatileNoTTLWarnRatio {
+		if expPct, risky := isVolatileLowTTLRisk(n.Info); risky {
+			if st.volatilePolicy == "" {
+				st.volatilePolicy = policy
+			}
+			if !st.hasVolatileExp || expPct < st.volatileMinExpPc {
+				st.volatileMinExpPc = expPct
+				st.hasVolatileExp = true
+			}
+			if ratio >= volatileNoTTLCritRatio {
+				st.volatileCrit = append(st.volatileCrit, n.Addr)
+			} else {
+				st.volatileWarn = append(st.volatileWarn, n.Addr)
+			}
+			return
+		}
+	}
+	if exceedsPressureThreshold(policy, ratio) {
+		st.pressureNodes = append(st.pressureNodes, n.Addr)
+	}
+}
+
+func isVolatilePolicy(policy string) bool {
+	switch policy {
+	case "volatile-lru", "volatile-lfu", "volatile-ttl", "volatile-random":
+		return true
+	default:
+		return false
+	}
+}
+
+func isVolatileLowTTLRisk(info client.ServerInfo) (expPct float64, risky bool) {
+	var totalKeys, totalExpires int64
+	for _, ks := range info.Keyspace {
+		totalKeys += ks.Keys
+		totalExpires += ks.Expires
+	}
+	if totalKeys < volatileNoTTLMinKeys || totalExpires*20 >= totalKeys {
+		return 0, false
+	}
+	return float64(totalExpires) * 100.0 / float64(totalKeys), true
 }
 
 func exceedsPressureThreshold(policy string, ratio float64) bool {
@@ -433,49 +567,68 @@ func exceedsPressureThreshold(policy string, ratio float64) bool {
 	return ratio >= defaultMemWarnRatio
 }
 
-func buildMemoryPressureFindings(
-	oomNodes, pressureNodes, warnEvictNodes, infoEvictNodes []string,
-	warnEvicted, infoEvicted int64,
-) []Finding {
+func buildMemoryPressureFindings(st memoryPressureState) []Finding {
 	var out []Finding
-	if len(oomNodes) > 0 {
+	if len(st.oomNodes) > 0 {
 		out = append(out, Finding{
 			Code:        "NOEVICTION_NEAR_OOM",
 			Severity:    SeverityCritical,
 			Title:       "Memory at >=90% of maxmemory with noeviction policy",
 			Explanation: "One or more primary nodes are within 10% of maxmemory while maxmemory-policy is 'noeviction'; incoming writes will start failing with -OOM errors.",
 			Fix:         "Run 'keystat prefixes' to reclaim bloated or TTL-less keys, raise maxmemory/scale out shards, or switch to an eviction policy (e.g. allkeys-lru or volatile-lru) if cache eviction is acceptable.",
-			Nodes:       uniqueSorted(oomNodes),
+			Nodes:       uniqueSorted(st.oomNodes),
 		})
 	}
-	if len(pressureNodes) > 0 {
+	if len(st.volatileCrit) > 0 || len(st.volatileWarn) > 0 {
+		sev := SeverityWarning
+		title := "Memory at >=85% of maxmemory under volatile-* policy with <5% expiring keys"
+		nodes := st.volatileWarn
+		if len(st.volatileCrit) > 0 {
+			sev = SeverityCritical
+			title = "Memory at >=90% of maxmemory under volatile-* policy with <5% expiring keys"
+			nodes = append(st.volatileCrit, st.volatileWarn...)
+		}
+		pol := st.volatilePolicy
+		if pol == "" {
+			pol = "volatile-*"
+		}
+		out = append(out, Finding{
+			Code:        "VOLATILE_POLICY_NO_TTL_OOM",
+			Severity:    sev,
+			Title:       title,
+			Explanation: fmt.Sprintf("maxmemory-policy is '%s' but only %.1f%% of keys have a TTL; volatile-* policies cannot evict keys without expirations and will fail writes with 'OOM command not allowed' once memory fills.", pol, st.volatileMinExpPc),
+			Fix:         "Add explicit EX/PX TTLs to cache keys, switch maxmemory-policy to an allkeys-* policy (e.g. allkeys-lru or allkeys-lfu), or expand maxmemory capacity.",
+			Nodes:       uniqueSorted(nodes),
+		})
+	}
+	if len(st.pressureNodes) > 0 {
 		out = append(out, Finding{
 			Code:        "HIGH_MEMORY_PRESSURE",
 			Severity:    SeverityWarning,
 			Title:       "Memory usage is near configured maxmemory limit",
 			Explanation: "High memory utilization (>=80% for volatile/noeviction or >=95% for allkeys-* caches) leaves little headroom for traffic bursts, replication buffers, and client output buffers.",
 			Fix:         "Audit top memory-consuming prefixes with 'keystat prefixes', add TTLs to transient data, or increase memory capacity.",
-			Nodes:       uniqueSorted(pressureNodes),
+			Nodes:       uniqueSorted(st.pressureNodes),
 		})
 	}
-	if len(warnEvictNodes) > 0 {
+	if len(st.warnEvictNodes) > 0 {
 		out = append(out, Finding{
 			Code:        "ACTIVE_EVICTIONS",
 			Severity:    SeverityWarning,
 			Title:       "Keys are being evicted due to maxmemory pressure",
-			Explanation: fmt.Sprintf("Observed %d evicted key(s) across %d node(s) under volatile eviction or >=90%% memory utilization, indicating working set pressure.", warnEvicted, len(warnEvictNodes)),
+			Explanation: fmt.Sprintf("Observed %d evicted key(s) across %d node(s) under volatile eviction or >=90%% memory utilization, indicating working set pressure.", st.warnEvicted, len(st.warnEvictNodes)),
 			Fix:         "Inspect cache hit rate and largest prefixes via 'keystat prefixes'; expand memory capacity or trim oversized key prefixes if evictions are unintended.",
-			Nodes:       uniqueSorted(warnEvictNodes),
+			Nodes:       uniqueSorted(st.warnEvictNodes),
 		})
 	}
-	if len(infoEvictNodes) > 0 {
+	if len(st.infoEvictNodes) > 0 {
 		out = append(out, Finding{
 			Code:        "ACTIVE_EVICTIONS",
 			Severity:    SeverityInfo,
 			Title:       "Historical key evictions recorded",
-			Explanation: fmt.Sprintf("Observed %d cumulative evicted key(s) across %d node(s); evicted_keys is a lifetime counter and steady-state evictions are normal under allkeys-* cache policies.", infoEvicted, len(infoEvictNodes)),
+			Explanation: fmt.Sprintf("Observed %d cumulative evicted key(s) across %d node(s); evicted_keys is a lifetime counter and steady-state evictions are normal under allkeys-* cache policies.", st.infoEvicted, len(st.infoEvictNodes)),
 			Fix:         "Monitor cache hit rate and eviction velocity over time; expand memory only if hit rate drops or hot items are evicted prematurely.",
-			Nodes:       uniqueSorted(infoEvictNodes),
+			Nodes:       uniqueSorted(st.infoEvictNodes),
 		})
 	}
 	return out
@@ -488,6 +641,9 @@ func checkUnboundedMaxMemory(topo *client.Topology) []Finding {
 			continue
 		}
 		if n.Info.MaxMemory == 0 {
+			if suppressUnboundedMaxMemory(n.Info) {
+				continue
+			}
 			nodes = append(nodes, n.Addr)
 		}
 	}
@@ -507,7 +663,7 @@ func checkUnboundedMaxMemory(topo *client.Topology) []Finding {
 func checkMemoryFragmentation(topo *client.Topology) []Finding {
 	var swapNodes, fragNodes []string
 	for _, n := range topo.Nodes {
-		if n.Err != "" {
+		if n.Err != "" || suppressAllocatorAndSwapRules(n.Info) {
 			continue
 		}
 		ratio := n.Info.MemFragmentationRatio
@@ -595,9 +751,78 @@ func collectNodePersistenceIssues(issues *persistenceIssues, n client.NodeSnapsh
 	}
 
 	persistenceActive := n.Info.AOFEnabled || saveEnabledByCfg || (!hasSaveCfg && n.Info.RDBBgsaveInProgress)
-	if persistenceActive && n.Info.TotalSystemMemory > 0 && float64(n.Info.UsedMemory) > 0.55*float64(n.Info.TotalSystemMemory) {
+	if persistenceActive && !suppressForkCoWRule(n.Info) && n.Info.TotalSystemMemory > 0 && float64(n.Info.UsedMemory) > 0.55*float64(n.Info.TotalSystemMemory) {
 		issues.cowNodes = append(issues.cowNodes, n.Addr)
 	}
+}
+
+func isAlternativeEngine(info client.ServerInfo) bool {
+	eng := strings.ToLower(strings.TrimSpace(info.Engine))
+	ver := strings.ToLower(strings.TrimSpace(info.Version))
+	switch eng {
+	case "dragonfly", "kvrocks", "garnet", "keydb", "upstash":
+		return true
+	}
+	if info.Raw != nil {
+		if info.Raw["dragonfly_version"] != "" || info.Raw["kvrocks_version"] != "" {
+			return true
+		}
+	}
+	return strings.Contains(ver, "dragonfly") || strings.Contains(ver, "kvrocks")
+}
+
+func isManagedProxyOrServerless(info client.ServerInfo) bool {
+	eng := strings.ToLower(strings.TrimSpace(info.Engine))
+	ver := strings.ToLower(strings.TrimSpace(info.Version))
+	mode := strings.ToLower(strings.TrimSpace(info.Mode))
+	for _, s := range []string{eng, ver, mode} {
+		if strings.Contains(s, "serverless") ||
+			strings.Contains(s, "enterprise") ||
+			strings.Contains(s, "upstash") ||
+			strings.Contains(s, "proxy") {
+			return true
+		}
+	}
+	if info.Raw == nil {
+		return false
+	}
+	if info.Raw["elasticache_serverless"] != "" || info.Raw["redis_enterprise"] != "" {
+		return true
+	}
+	for _, key := range []string{"os", "server_name", "executable"} {
+		v := strings.ToLower(info.Raw[key])
+		if strings.Contains(v, "serverless") ||
+			strings.Contains(v, "enterprise") ||
+			strings.Contains(v, "redislabs") ||
+			strings.Contains(v, "upstash") {
+			return true
+		}
+	}
+	return false
+}
+
+func suppressAllocatorAndSwapRules(info client.ServerInfo) bool {
+	if isAlternativeEngine(info) || isManagedProxyOrServerless(info) {
+		return true
+	}
+	if len(info.Raw) > 0 && strings.TrimSpace(info.Raw["mem_allocator"]) == "" && info.TotalSystemMemory == 0 {
+		return true
+	}
+	return false
+}
+
+func suppressForkCoWRule(info client.ServerInfo) bool {
+	return isAlternativeEngine(info) || isManagedProxyOrServerless(info)
+}
+
+func suppressUnboundedMaxMemory(info client.ServerInfo) bool {
+	if isManagedProxyOrServerless(info) && info.TotalSystemMemory == 0 {
+		return true
+	}
+	if isAlternativeEngine(info) && info.TotalSystemMemory == 0 {
+		return true
+	}
+	return false
 }
 
 func buildPersistenceFindings(issues persistenceIssues) []Finding {

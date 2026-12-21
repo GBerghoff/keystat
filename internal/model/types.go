@@ -16,6 +16,7 @@ type PrefixStat struct {
 	SampledBytes     int64          `json:"sampled_bytes"`
 	EstBytes         int64          `json:"est_bytes"`
 	MemorySharePct   float64        `json:"memory_share_pct"`
+	MinKeyBytes      int64          `json:"min_key_bytes,omitempty"`
 	MaxKeyBytes      int64          `json:"max_key_bytes"`
 	ExampleKey       string         `json:"example_key,omitempty"`
 	NoTTLKeys        int64          `json:"no_ttl_keys"`

@@ -582,3 +582,47 @@ func TestDiffTextEmptyQuotesAndSharedLongPrefixMiddleTruncate(t *testing.T) {
 		t.Fatalf("DiffText should middle-truncate long shared-prefix values so differing tails stay visible:\n%s", out)
 	}
 }
+
+func TestDiffTextAndShortPartialComparison(t *testing.T) {
+	for _, ident := range []bool{true, false} {
+		rep := &diff.Report{
+			Left:             diff.EndpointSummary{Label: "staging", Primaries: 1},
+			Right:            diff.EndpointSummary{Label: "prod", Primaries: 1},
+			Identical:        ident,
+			Partial:          true,
+			UnchangedConfigs: 4,
+			Warnings:         []string{"right: CONFIG GET unavailable: NOPERM"},
+		}
+		for _, tc := range allStyles() {
+			txt := ansi.Strip(DiffText(rep, tc.st))
+			if !strings.Contains(txt, "IDENTICAL (PARTIAL)") {
+				t.Fatalf("%s (identical=%v): expected IDENTICAL (PARTIAL) in DiffText:\n%s", tc.name, ident, txt)
+			}
+			if strings.Contains(txt, "IDENTICAL  ") {
+				t.Fatalf("%s (identical=%v): must not render unqualified IDENTICAL when Partial is true:\n%s", tc.name, ident, txt)
+			}
+
+			short := ansi.Strip(DiffShort(rep, tc.st))
+			if !strings.Contains(short, "identical=partial") || !strings.Contains(short, "[PARTIAL]") {
+				t.Fatalf("%s (identical=%v): expected identical=partial and [PARTIAL] in DiffShort:\n%s", tc.name, ident, short)
+			}
+		}
+	}
+
+	partialWithDiff := &diff.Report{
+		Left:      diff.EndpointSummary{Label: "staging"},
+		Right:     diff.EndpointSummary{Label: "prod"},
+		Identical: false,
+		Partial:   true,
+		Summary:   diff.Summary{Warning: 1},
+		Diffs: []diff.ItemDiff{
+			{Category: "config", Key: "maxmemory", Left: "100", Right: "200", Severity: diff.SeverityWarning},
+		},
+	}
+	if got := ansi.Strip(DiffText(partialWithDiff, allStyles()[0].st)); !strings.Contains(got, "[PARTIAL]") {
+		t.Fatalf("expected [PARTIAL] marker on DiffText with diffs:\n%s", got)
+	}
+	if got := ansi.Strip(DiffShort(partialWithDiff, allStyles()[0].st)); !strings.Contains(got, "[PARTIAL]") {
+		t.Fatalf("expected [PARTIAL] marker on DiffShort with diffs:\n%s", got)
+	}
+}

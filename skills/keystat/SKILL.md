@@ -17,9 +17,9 @@ Diagnostic CLI for Valkey and Redis. Mutating commands and blocking commands (`K
 
 ## Usage Notes
 
-- **Target instance:** Pass `-u` / `--url <url>` (or a positional URL on `doctor`/`stat`/`nodes`/`slowlog`/`clients`), `-P` / `--profile <profile>`, `-n` / `--db <db>`, `--password-stdin`, `--aws-iam` (with `--aws-service` auto-detected for ElastiCache/MemoryDB; for AWS SSO or assumed roles, run `eval "$(aws configure export-credentials --profile <name> --format env)"` first), or env vars `KEYSTAT_URL`, `VALKEY_URL`, `REDIS_URL`, and `REDISCLI_AUTH`. Saved profiles live in `~/.config/keystat/config.yaml`.
+- **Target instance:** Pass `-u` / `--url <url>` (required for `prefixes`, `hotkeys`, and `streams` because their positional argument is a key glob `[pattern]`; positional URLs work on `doctor`/`stat`/`nodes`/`slowlog`/`clients`), `-P` / `--profile <profile>`, `-n` / `--db <db>`, `--password-stdin`, `--aws-iam` (with `--aws-service` auto-detected for ElastiCache/MemoryDB; for AWS SSO or assumed roles, run `eval "$(aws configure export-credentials --profile <name> --format env)"` first), or env vars `KEYSTAT_URL`, `VALKEY_URL`, `REDIS_URL`, and `REDISCLI_AUTH`. Saved profiles live in `~/.config/keystat/config.yaml`.
 - **JSON top-level shapes:** `streams` and `clients` return JSON arrays (`[]`); `doctor`, `stat`, `hotkeys`, `prefixes`, `rdb`, `inspect`, `nodes`, `slowlog`, and `diff` return JSON objects (`{}`).
-- **Production safety:** `prefixes` prefers replicas by default while `hotkeys` scans primaries by default (pass `--prefer-replica` on `hotkeys` only when read traffic is routed to replicas); both pace `SCAN` by RTT, and `--sample` should stay conservative on busy clusters. For deep offline analysis, run `keystat rdb <file>` on an RDB snapshot instead.
+- **Production safety:** `prefixes` prefers replicas by default while `hotkeys` scans primaries by default (pass `--prefer-replica` on `hotkeys` only when read traffic is routed to replicas); both pace `SCAN` by RTT, and `--sample` should stay conservative on busy clusters. For deep offline analysis, run `keystat rdb <file.rdb | file.rdb.gz | ->` on an RDB file, gzipped RDB, or stdin stream instead.
 
 ## Subcommands
 
@@ -27,15 +27,15 @@ Diagnostic CLI for Valkey and Redis. Mutating commands and blocking commands (`K
 |---|---|
 | `keystat doctor -c` | Health checks across memory/OOM risk, fragmentation, evictions, persistence, replication lag, cluster slots, and config risks (`--exit-zero` always exits `0`) |
 | `keystat stat -c` | Sample real-time `ops_per_sec`, `evicted_per_sec`, live `window_hit_rate_pct` vs stale `lifetime_hit_rate_pct`, and per-node `PING` `p50_ms`/`p95_ms`/`p99_ms`/`jitter_ms` (`--samples`, `--interval`) |
-| `keystat hotkeys [pattern] -c` | Find hot keys and prefixes without `MONITOR`: scans primaries by default via LFU `OBJECT FREQ` or active `OBJECT IDLETIME` recency (`--pattern`, `--sample`, `--top`, `--prefer-replica`) |
-| `keystat prefixes [pattern] -c` | Sample keyspace prefix counts, types, memory, `key_share_margin_pct`, `ttl_buckets` (`no_ttl`, `under_5m`, `5m_to_1h`, `1h_to_24h`, `1d_to_7d`, `over_7d`), and largest individual `top_keys` (`--pattern`, `--top-keys <N>`, `0` to disable) |
-| `keystat rdb <file> -c` | Analyze an offline RDB dump without touching a live cluster, including exact `ttl_buckets` (evaluated against RDB `ctime`) and `top_keys` (`--top-keys <N>`, `--include-expired`) |
+| `keystat hotkeys -u <url> [pattern] -c` | Find hot keys and prefixes without `MONITOR`: scans primaries by default via LFU `OBJECT FREQ` or active `OBJECT IDLETIME` recency (`--pattern`, `--sample`, `--top`, `--prefer-replica`; always pass `-u <url>` rather than a positional URL) |
+| `keystat prefixes -u <url> [pattern] -c` | Sample keyspace prefix counts, types, memory, `key_share_margin_pct`, `ttl_buckets` (`no_ttl`, `under_5m`, `5m_to_1h`, `1h_to_24h`, `1d_to_7d`, `over_7d`), and largest individual `top_keys` (`--pattern`, `--top-keys <N>`, `0` to disable; always pass `-u <url>` rather than a positional URL) |
+| `keystat rdb <file.rdb \| file.rdb.gz \| -> -c` | Analyze an offline `.rdb`, gzipped `.rdb.gz`, or `-` (stdin) RDB stream without touching a live cluster, including exact `ttl_buckets` (evaluated against RDB `ctime`) and `top_keys` (`--top-keys <N>`, `--include-expired`) |
 | `keystat inspect <key> -c` | Key type, encoding, memory usage, TTL, and redacted value preview (`--fail-if-missing` exits `1` if absent) |
 | `keystat nodes -c` | Cluster topology, primary/replica roles, slot ownership, memory, and health |
-| `keystat streams [pattern] -c` | Stream lengths, consumer groups, pending entries, lag, and `pending_consumers` (`name`, `pending`, `idle_ms`, `--pattern`) |
+| `keystat streams -u <url> [pattern] -c` | Stream lengths, consumer groups, pending entries, lag, and `pending_consumers` (`name`, `pending`, `idle_ms`, `--pattern`; always pass `-u <url>` rather than a positional URL) |
 | `keystat slowlog -c` | Recent slowlog entries and latency events with durations and redacted command args |
 | `keystat clients -c` | Connected client list, idle times, output buffers, and last commands |
-| `keystat diff <left> <right> -c` | Compare topology, configs, ACLs, and modules across profile names or URLs; pass `--prefixes` for sampled keyspace prefixes (`--configs-only`, `--acls-only`, `--exit-zero`) |
+| `keystat diff <left> <right> -c` | Compare topology, configs (with `INFO` fallback under `-NOPERM`), order-preserving ACLs, and modules across profile names or URLs; marks `partial: true` / `IDENTICAL (PARTIAL)` when commands are restricted; pass `--prefixes` for sampled keyspace prefixes (`--configs-only`, `--acls-only`, `--exit-zero`) |
 | `keystat cmd -c <CMD> [args...]` | Run a read-safe Valkey/Redis command (place short flags like `-c`/`-s` before `<CMD>` or `--compact` after; blocks writes, `KEYS`, `MONITOR`, `DEBUG`, `EVAL_RO`, `FCALL_RO`, `PFCOUNT`, `LCS`, `DUMP`) |
 | `keystat profile` | List, add, inspect, or manage saved connection profiles |
 

@@ -17,6 +17,7 @@ import (
 	"github.com/GBerghoff/keystat/internal/client"
 	"github.com/GBerghoff/keystat/internal/config"
 	"github.com/GBerghoff/keystat/internal/exitcode"
+	"github.com/GBerghoff/keystat/internal/redact"
 	"github.com/GBerghoff/keystat/internal/render"
 	"github.com/GBerghoff/keystat/internal/ui"
 )
@@ -375,6 +376,14 @@ func mergePatternArg(args []string, flagPattern string) (string, error) {
 		return flagPattern, nil
 	}
 	pos := strings.TrimSpace(args[0])
+	if len(args) == 1 && isTargetURLArg(pos) {
+		safeRedactedURL := redact.SanitizeInline(redact.RedactURL(pos))
+		return "", exitcode.New(
+			exitcode.BadRequest,
+			fmt.Sprintf("positional argument %q looks like a connection URL; pass -u %s to set the target (or --pattern %q to filter keys)", safeRedactedURL, safeRedactedURL, safeRedactedURL),
+			nil,
+		)
+	}
 	if flagPattern != "" && pos != "" && flagPattern != pos {
 		return "", exitcode.New(exitcode.BadRequest, "conflicting positional pattern and --pattern flag", nil)
 	}

@@ -315,6 +315,7 @@ func TestPrefixesTextAndShort(t *testing.T) {
 		},
 		Prefixes: []model.PrefixStat{
 			{Pattern: "sess:v2:<uuid>\x1b[31m", DominantType: "hash", EstKeys: 800_000, EstBytes: 2 << 30, MemorySharePct: 50.0, NoTTLPct: 98.2, IdleP50Seconds: 967680},
+			{Pattern: "cache:med:<int>", DominantType: "string", EstKeys: 4_000, EstBytes: 4 << 20, MemorySharePct: 2.0, NoTTLPct: 97.5, IdleP50Seconds: 120},
 			{Pattern: "cache:small:<int>", DominantType: "string", EstKeys: 500, EstBytes: 512 << 10, MemorySharePct: 0.1, NoTTLPct: 100.0, IdleP50Seconds: 0},
 			{Pattern: "feed:item:<int>", DominantType: "zset", EstKeys: 100_000, EstBytes: 512 << 20, MemorySharePct: 12.5, NoTTLPct: 12.0, IdleP50Seconds: 840},
 			{Pattern: "jobs:queue:<int>", DominantType: "list", EstKeys: 50_000, EstBytes: 256 << 20, MemorySharePct: 6.2, NoTTLPct: 0.0, IdleP50Seconds: 18},
@@ -339,11 +340,16 @@ func TestPrefixesTextAndShort(t *testing.T) {
 			}
 		}
 
-		// Verify NO_TTL warning style triggers only when >=95% AND EstBytes >= 1 MiB.
+		// Verify 3-tier NO_TTL severity styling: Fail (>=32 MiB), Warn (1..32 MiB), Value (<1 MiB).
 		if tc.st.Color {
-			warnRendered := tc.st.Warn.Render(" 98.2%")
-			if !strings.Contains(out, warnRendered) && !strings.Contains(out, tc.st.Warn.Render("98.2%")) {
-				t.Errorf("%s expected high-memory no-TTL cell to use Warn style", tc.name)
+			if !strings.Contains(out, tc.st.Fail.Render(" 98.2%")) && !strings.Contains(out, tc.st.Fail.Render("98.2%")) {
+				t.Errorf("%s expected major memory hog no-TTL cell to use Fail style", tc.name)
+			}
+			if !strings.Contains(out, tc.st.Warn.Render(" 97.5%")) && !strings.Contains(out, tc.st.Warn.Render("97.5%")) {
+				t.Errorf("%s expected 4 MiB no-TTL cell to use Warn style", tc.name)
+			}
+			if strings.Contains(out, tc.st.Warn.Render("100.0%")) || strings.Contains(out, tc.st.Fail.Render("100.0%")) {
+				t.Errorf("%s expected tiny <1 MiB prefix with 100%% no-TTL not to use Warn or Fail style", tc.name)
 			}
 		}
 
@@ -354,10 +360,32 @@ func TestPrefixesTextAndShort(t *testing.T) {
 		if len(lines) < 4 || len(lines) > 10 {
 			t.Errorf("%s PrefixesShort line count = %d, want 4-10:\n%s", tc.name, len(lines), sStripped)
 		}
-		for _, want := range []string{"source:", "keys:", "±1.8% key-share", "memory:", "sess:v2:<uuid>", "+1 more"} {
+		for _, want := range []string{"source:", "keys:", "±1.8% key-share", "memory:", "sess:v2:<uuid>", "+2 more"} {
 			if !strings.Contains(sStripped, want) {
 				t.Errorf("%s PrefixesShort missing %q in:\n%s", tc.name, want, sStripped)
 			}
+		}
+	}
+}
+
+func TestNoTTLSeverityThresholds(t *testing.T) {
+	cases := []struct {
+		name  string
+		pct   float64
+		bytes int64
+		share float64
+		want  int
+	}{
+		{"below_pct", 94.9, 64 << 20, 80.0, 0},
+		{"below_byte_floor", 100.0, (1 << 20) - 1, 90.0, 0},
+		{"warn_floor", 95.0, 1 << 20, 1.0, 1},
+		{"warn_mid_low_share", 99.0, 16 << 20, 24.9, 1},
+		{"crit_16m_high_share", 95.0, 16 << 20, 25.0, 2},
+		{"crit_32m_any_share", 95.0, 32 << 20, 2.0, 2},
+	}
+	for _, tc := range cases {
+		if got := NoTTLSeverity(tc.pct, tc.bytes, tc.share); got != tc.want {
+			t.Errorf("%s: NoTTLSeverity(%.1f, %d, %.1f) = %d, want %d", tc.name, tc.pct, tc.bytes, tc.share, got, tc.want)
 		}
 	}
 }

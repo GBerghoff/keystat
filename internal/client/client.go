@@ -11,11 +11,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/GBerghoff/keystat/internal/config"
@@ -32,11 +34,24 @@ const (
 	defaultTimeout     = 5 * time.Second
 )
 
+var aLongTimeAgo = time.Unix(1, 0)
+
+type addrZone uint8
+
+const (
+	zoneUnknown addrZone = iota
+	zonePublic
+	zonePrivate
+	zoneLinkLocal
+	zoneLoopback
+)
+
 type pooledConn struct {
 	netConn  net.Conn
 	r        *bufio.Reader
 	w        *bufio.Writer
 	readOnly bool
+	poisoned bool
 }
 
 func (pc *pooledConn) close() {
@@ -55,6 +70,7 @@ type Client struct {
 	mu               sync.Mutex
 	pools            map[string][]*pooledConn
 	primaryAddr      string
+	seedZone         addrZone
 	sentinelResolved bool
 	slotAddrs        [totalHashSlots]string
 	hasSlotTable     bool
@@ -96,6 +112,7 @@ func New(target *config.ResolvedTarget) (*Client, error) {
 		nowFunc:         time.Now,
 		pools:           make(map[string][]*pooledConn),
 		primaryAddr:     cp.Addr,
+		seedZone:        initialSeedZone(cp.Addr),
 	}
 	c.allowWrite.Store(cp.AllowWrite)
 	return c, nil
@@ -305,8 +322,12 @@ func (c *Client) runPipelineOnConn(ctx context.Context, pc *pooledConn, readOnly
 	if err := c.applyDeadline(ctx, pc); err != nil {
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(time.Now()) })
-	defer stop()
+	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(aLongTimeAgo) })
+	defer func() {
+		if !stop() {
+			pc.poisoned = true
+		}
+	}()
 
 	if err := c.ensureConnMode(ctx, pc, readOnlyReplica); err != nil {
 		return nil, err
@@ -359,7 +380,7 @@ func (c *Client) execSingle(ctx context.Context, addr string, readOnlyReplica, a
 }
 
 func (c *Client) finishConn(addr string, pc *pooledConn, mutating bool) {
-	if mutating {
+	if mutating || pc.poisoned {
 		pc.close()
 		return
 	}
@@ -395,7 +416,8 @@ func isConnStateMutating(args []string) bool {
 	switch cmd {
 	case "SELECT", "MULTI", "EXEC", "DISCARD", "AUTH", "HELLO",
 		"QUIT", "READONLY", "READWRITE", "RESET",
-		"SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE":
+		"SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE",
+		"MONITOR", "WATCH", "UNWATCH", "SYNC", "PSYNC", "REPLCONF":
 		return true
 	case "CLIENT":
 		if len(args) < 2 {
@@ -425,8 +447,12 @@ func (c *Client) runSingleOnConn(ctx context.Context, pc *pooledConn, readOnlyRe
 	if err := c.applyDeadline(ctx, pc); err != nil {
 		return resp.Value{}, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(time.Now()) })
-	defer stop()
+	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(aLongTimeAgo) })
+	defer func() {
+		if !stop() {
+			pc.poisoned = true
+		}
+	}()
 
 	if err := c.ensureConnMode(ctx, pc, readOnlyReplica); err != nil {
 		return resp.Value{}, err
@@ -544,7 +570,7 @@ func (c *Client) discoverSentinelMaster(ctx context.Context, sentinelAddr, maste
 	if err := c.applyDeadline(ctx, pc); err != nil {
 		return "", err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(time.Now()) })
+	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(aLongTimeAgo) })
 	defer stop()
 
 	val, err := execRawOnConn(pc, "SENTINEL", "GET-MASTER-ADDR-BY-NAME", masterName)
@@ -614,21 +640,175 @@ func (c *Client) validatePeerAddr(addr string) error {
 	if pErr != nil || port < 1 || port > 65535 {
 		return exitcode.New(exitcode.Connection, fmt.Sprintf("invalid peer port in %q", redact.SanitizeInline(addr)), nil)
 	}
-	hostNoZone, _, _ := strings.Cut(host, "%")
-	if ip := net.ParseIP(hostNoZone); ip != nil && ip.IsLinkLocalUnicast() && !isLinkLocalAddr(c.target.Addr) {
-		return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to link-local address %q", redact.SanitizeInline(addr)), nil)
+	hostNoZone, _, _ := strings.Cut(strings.Trim(host, "[]"), "%")
+	if ip, parseErr := netip.ParseAddr(hostNoZone); parseErr == nil {
+		if err := checkPeerIP(ip, c.getSeedZone(), addr); err != nil {
+			return err
+		}
+	}
+	if err := c.validatePeerTLSHost(addr); err != nil {
+		return err
 	}
 	return nil
 }
 
-func isLinkLocalAddr(addr string) bool {
-	h, _, err := net.SplitHostPort(addr)
-	if err != nil {
-		return false
+func (c *Client) isPeerAddr(addr string) bool {
+	return !strings.EqualFold(strings.TrimSpace(addr), strings.TrimSpace(c.target.Addr))
+}
+
+func (c *Client) getSeedZone() addrZone {
+	c.mu.Lock()
+	z := c.seedZone
+	c.mu.Unlock()
+	return z
+}
+
+func (c *Client) setSeedZone(z addrZone) {
+	if z == zoneUnknown {
+		return
+	}
+	c.mu.Lock()
+	c.seedZone = z
+	c.mu.Unlock()
+}
+
+func initialSeedZone(addr string) addrZone {
+	h := strings.TrimSpace(hostFromAddr(addr))
+	if h == "" {
+		return zoneUnknown
+	}
+	if strings.EqualFold(h, "localhost") {
+		return zoneLoopback
 	}
 	hNoZone, _, _ := strings.Cut(h, "%")
-	ip := net.ParseIP(hNoZone)
-	return ip != nil && ip.IsLinkLocalUnicast()
+	ip, err := netip.ParseAddr(hNoZone)
+	if err != nil {
+		return zoneUnknown
+	}
+	return classifyNetIP(ip)
+}
+
+func classifyNetIP(ip netip.Addr) addrZone {
+	ip = ip.Unmap()
+	switch {
+	case !ip.IsValid():
+		return zoneUnknown
+	case ip.IsLoopback():
+		return zoneLoopback
+	case ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast():
+		return zoneLinkLocal
+	case ip.IsPrivate():
+		return zonePrivate
+	default:
+		return zonePublic
+	}
+}
+
+func checkPeerIP(ip netip.Addr, seedZone addrZone, label string) error {
+	ip = ip.Unmap()
+	if !ip.IsValid() {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("invalid resolved peer address %q", redact.SanitizeInline(label)), nil)
+	}
+	if ip.IsUnspecified() {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to unspecified address %q", redact.SanitizeInline(label)), nil)
+	}
+	if ip.IsMulticast() {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to multicast address %q", redact.SanitizeInline(label)), nil)
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+		if seedZone != zoneLinkLocal {
+			return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to link-local address %q", redact.SanitizeInline(label)), nil)
+		}
+		return nil
+	}
+	if ip.IsLoopback() {
+		if seedZone != zoneLoopback {
+			return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to loopback address %q from non-loopback seed", redact.SanitizeInline(label)), nil)
+		}
+		return nil
+	}
+	if ip.IsPrivate() && seedZone == zonePublic {
+		return exitcode.New(exitcode.Connection, fmt.Sprintf("refusing redirect to private address %q from public seed", redact.SanitizeInline(label)), nil)
+	}
+	return nil
+}
+
+func parseControlAddrIP(address string) (netip.Addr, bool) {
+	if ap, err := netip.ParseAddrPort(address); err == nil {
+		return ap.Addr().Unmap(), true
+	}
+	h, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	hNoZone, _, _ := strings.Cut(strings.Trim(h, "[]"), "%")
+	ip, err := netip.ParseAddr(hNoZone)
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return ip.Unmap(), true
+}
+
+func (c *Client) validatePeerTLSHost(peerAddr string) error {
+	if !c.target.TLS || c.target.Insecure || (c.target.Password == "" && !c.target.AWSIAM) {
+		return nil
+	}
+	if !c.isPeerAddr(peerAddr) {
+		return nil
+	}
+	peerHost := normalizeHostname(hostFromAddr(peerAddr))
+	if peerHost == "" || net.ParseIP(peerHost) != nil {
+		return nil
+	}
+	seedHost := normalizeHostname(hostFromAddr(c.target.Addr))
+	if net.ParseIP(seedHost) != nil {
+		seedHost = ""
+	}
+	sniHost := normalizeHostname(c.target.ServerName)
+	if net.ParseIP(sniHost) != nil {
+		sniHost = ""
+	}
+	if seedHost == "" && sniHost == "" {
+		if c.getSeedZone() == zoneLoopback && peerHost == "localhost" {
+			return nil
+		}
+		return exitcode.New(
+			exitcode.Connection,
+			fmt.Sprintf("refusing cross-domain TLS redirect to %q with credentials configured", redact.SanitizeInline(peerHost)),
+			nil,
+		)
+	}
+	if hostsShareParentDomain(peerHost, seedHost) || hostsShareParentDomain(peerHost, sniHost) {
+		return nil
+	}
+	return exitcode.New(
+		exitcode.Connection,
+		fmt.Sprintf("refusing cross-domain TLS redirect to %q with credentials configured", redact.SanitizeInline(peerHost)),
+		nil,
+	)
+}
+
+func normalizeHostname(h string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+}
+
+func hostsShareParentDomain(peerHost, refHost string) bool {
+	if peerHost == "" || refHost == "" {
+		return false
+	}
+	if peerHost == refHost {
+		return true
+	}
+	pLabels := strings.Split(peerHost, ".")
+	rLabels := strings.Split(refHost, ".")
+	common := 0
+	for pi, ri := len(pLabels)-1, len(rLabels)-1; pi >= 0 && ri >= 0; pi, ri = pi-1, ri-1 {
+		if pLabels[pi] == "" || pLabels[pi] != rLabels[ri] {
+			break
+		}
+		common++
+	}
+	return common >= 2
 }
 
 func (c *Client) dialSentinelConn(ctx context.Context, addr string) (*pooledConn, error) {
@@ -641,7 +821,7 @@ func (c *Client) dialSentinelConn(ctx context.Context, addr string) (*pooledConn
 			pc.close()
 			return nil, err
 		}
-		stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(time.Now()) })
+		stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(aLongTimeAgo) })
 		authErr := c.authenticateConn(pc)
 		stop()
 		if authErr != nil {
@@ -714,8 +894,13 @@ func (c *Client) dialConn(ctx context.Context, addr string) (*pooledConn, error)
 		pc.close()
 		return nil, err
 	}
-	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(time.Now()) })
-	defer stop()
+	stop := context.AfterFunc(ctx, func() { _ = pc.netConn.SetDeadline(aLongTimeAgo) })
+	stopped := false
+	defer func() {
+		if !stopped {
+			stop()
+		}
+	}()
 
 	if err := c.authenticateConn(pc); err != nil {
 		pc.close()
@@ -735,6 +920,15 @@ func (c *Client) dialConn(ctx context.Context, addr string) (*pooledConn, error)
 			return nil, c.mapRESPError(selVal)
 		}
 	}
+	stopped = true
+	if !stop() {
+		pc.close()
+		err := ctx.Err()
+		if err == nil {
+			err = context.Canceled
+		}
+		return nil, mapNetError("context", err)
+	}
 	return pc, nil
 }
 
@@ -746,6 +940,13 @@ func hostFromAddr(addr string) string {
 }
 
 func (c *Client) dialTransport(ctx context.Context, addr string) (*pooledConn, error) {
+	isPeer := c.isPeerAddr(addr)
+	if isPeer {
+		if err := c.validatePeerTLSHost(addr); err != nil {
+			return nil, err
+		}
+	}
+
 	dialCtx := ctx
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
@@ -754,9 +955,22 @@ func (c *Client) dialTransport(ctx context.Context, addr string) (*pooledConn, e
 	}
 
 	dialer := &net.Dialer{Timeout: c.target.Timeout}
+	if isPeer && c.target.Network != "unix" {
+		seedZone := c.getSeedZone()
+		dialer.Control = func(_, address string, _ syscall.RawConn) error {
+			ip, ok := parseControlAddrIP(address)
+			if !ok {
+				return exitcode.New(exitcode.Connection, fmt.Sprintf("invalid resolved peer address %q", redact.SanitizeInline(address)), nil)
+			}
+			return checkPeerIP(ip, seedZone, address)
+		}
+	}
 	conn, err := dialer.DialContext(dialCtx, c.target.Network, addr)
 	if err != nil {
 		return nil, mapNetError("dial "+redact.SanitizeInline(addr), err)
+	}
+	if !isPeer && c.target.Network != "unix" {
+		c.recordSeedRemoteAddr(conn.RemoteAddr())
 	}
 
 	if c.tlsCfg != nil {
@@ -779,6 +993,16 @@ func (c *Client) dialTransport(ctx context.Context, addr string) (*pooledConn, e
 		r:       bufio.NewReaderSize(conn, 32*1024),
 		w:       bufio.NewWriterSize(conn, 16*1024),
 	}, nil
+}
+
+func (c *Client) recordSeedRemoteAddr(ra net.Addr) {
+	ta, ok := ra.(*net.TCPAddr)
+	if !ok || ta == nil {
+		return
+	}
+	if ip, ok := netip.AddrFromSlice(ta.IP); ok {
+		c.setSeedZone(classifyNetIP(ip))
+	}
 }
 
 func (c *Client) resolveIAMService() string {

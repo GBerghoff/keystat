@@ -1,9 +1,14 @@
 package redact
 
 import (
+	"bytes"
 	"math"
 	"strings"
 )
+
+type byteSeq interface {
+	~string | ~[]byte
+}
 
 // CollapseKeyPattern normalizes dynamic identifier segments in a Valkey/Redis key
 // (UUIDs, integers, dates, IPs, emails, JWTs, ULIDs, hex digests, and high-entropy tokens)
@@ -24,13 +29,19 @@ func CollapseKeyPattern(key string) (pattern string, collapsed bool) {
 			continue
 		}
 		seg := clean[segStart:i]
-		if tok, ok := classifySegment(seg); ok {
+		if tok, braced, ok := classifySegmentParts(seg); ok {
 			if !collapsed {
 				b.Grow(len(clean))
 				b.WriteString(clean[:segStart])
 				collapsed = true
 			}
-			b.WriteString(tok)
+			if braced {
+				b.WriteByte('{')
+				b.WriteString(tok)
+				b.WriteByte('}')
+			} else {
+				b.WriteString(tok)
+			}
 		} else if collapsed {
 			b.WriteString(seg)
 		}
@@ -43,6 +54,62 @@ func CollapseKeyPattern(key string) (pattern string, collapsed bool) {
 		return clean, false
 	}
 	return b.String(), true
+}
+
+// AppendCollapsedKeyPattern appends the collapsed key pattern for key onto dst
+// without heap allocations when key is clean printable ASCII.
+func AppendCollapsedKeyPattern(dst, key []byte) ([]byte, bool) {
+	if len(key) == 0 {
+		return dst, false
+	}
+	if !isCleanInlineASCIIBytes(key) {
+		pat, collapsed := CollapseKeyPattern(string(key))
+		return append(dst, pat...), collapsed
+	}
+	if bytes.IndexByte(key, '@') >= 0 && looksLikeEmail(key) {
+		return append(dst, "<email>"...), true
+	}
+
+	var collapsed bool
+	segStart := 0
+	for i := 0; i <= len(key); i++ {
+		if i < len(key) && !isKeyDelimiter(key[i]) {
+			continue
+		}
+		seg := key[segStart:i]
+		if tok, braced, ok := classifySegmentParts(seg); ok {
+			if !collapsed {
+				dst = append(dst, key[:segStart]...)
+				collapsed = true
+			}
+			if braced {
+				dst = append(dst, '{')
+				dst = append(dst, tok...)
+				dst = append(dst, '}')
+			} else {
+				dst = append(dst, tok...)
+			}
+		} else if collapsed {
+			dst = append(dst, seg...)
+		}
+		if collapsed && i < len(key) {
+			dst = append(dst, key[i])
+		}
+		segStart = i + 1
+	}
+	if !collapsed {
+		return append(dst, key...), false
+	}
+	return dst, true
+}
+
+func isCleanInlineASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c < 0x20 || c >= 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 // TopPrefix extracts the leading N delimiter-separated segments of a collapsed key pattern (e.g. `sess:v2:*`).
@@ -69,46 +136,34 @@ func isKeyDelimiter(c byte) bool {
 	return c == ':' || c == '/' || c == '|'
 }
 
-func classifySegment(seg string) (string, bool) {
+func classifySegmentParts[S byteSeq](seg S) (tok string, braced bool, ok bool) {
 	n := len(seg)
 	if n == 0 {
-		return "", false
+		return "", false, false
 	}
 	// Strip cluster hash-tag braces `{...}` while preserving braces around the placeholder.
 	if n > 2 && seg[0] == '{' && seg[n-1] == '}' {
-		if inner, ok := classifySegment(seg[1 : n-1]); ok {
-			return "{" + inner + "}", true
+		inner := seg[1 : n-1]
+		if innerTok, innerOk := classifyInnerSegment(inner); innerOk {
+			return innerTok, true, true
 		}
-		return "", false
+		return "", false, false
 	}
-	if tok, ok := classifySensitiveSegment(seg); ok {
-		return tok, true
-	}
-	return classifyStructuredSegment(seg)
+	tok, ok = classifyInnerSegment(seg)
+	return tok, false, ok
 }
 
-func classifySensitiveSegment(seg string) (string, bool) {
-	if strings.HasPrefix(seg, "eyJhbG") || containsJWT(seg) {
-		return "<jwt>", true
-	}
-	if containsAPIKey(seg) {
-		return "<token>", true
-	}
-	if looksLikeEmail(seg) {
-		return "<email>", true
-	}
-	return "", false
-}
-
-func classifyStructuredSegment(seg string) (string, bool) {
+func classifyInnerSegment[S byteSeq](seg S) (string, bool) {
 	n := len(seg)
 	switch {
-	case n == 36 && isUUID(seg):
-		return "<uuid>", true
-	case isDateSegment(seg):
+	case n == 8 && isCompactYMD(seg):
 		return "<date>", true
 	case isAllDigits(seg):
 		return "<int>", true
+	case n == 36 && isUUID(seg):
+		return "<uuid>", true
+	case n >= 10 && seg[4] == '-' && seg[7] == '-' && isISODate(seg):
+		return "<date>", true
 	case isIPv4(seg):
 		return "<ip>", true
 	case n == 26 && isULID(seg):
@@ -118,14 +173,52 @@ func classifyStructuredSegment(seg string) (string, bool) {
 			return "<uuid>", true
 		}
 		return "<hex>", true
-	case n >= 20 && isHighEntropyToken(seg):
-		return "<token>", true
-	default:
-		return "", false
 	}
+	if tok, ok := classifySensitiveSegment(seg); ok {
+		return tok, true
+	}
+	if n >= 20 && isHighEntropyToken(seg) {
+		return "<token>", true
+	}
+	return "", false
 }
 
-func hasTrailingWordBoundary(s string, minEnd, maxEnd int) bool {
+func classifySensitiveSegment[S byteSeq](seg S) (string, bool) {
+	if hasPrefixAtSeq(seg, 0, "eyJhbG") || containsJWTSeq(seg) {
+		return "<jwt>", true
+	}
+	if containsAPIKeySeq(seg) {
+		return "<token>", true
+	}
+	if looksLikeEmail(seg) {
+		return "<email>", true
+	}
+	return "", false
+}
+
+func hasPrefixAtSeq[S byteSeq](s S, i int, prefix string) bool {
+	if len(s)-i < len(prefix) {
+		return false
+	}
+	for k := 0; k < len(prefix); k++ {
+		if s[i+k] != prefix[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func indexJWTPrefix[S byteSeq](s S, start int) int {
+	limit := len(s) - 2
+	for i := start; i < limit; i++ {
+		if s[i] == 'e' && s[i+1] == 'y' && s[i+2] == 'J' {
+			return i
+		}
+	}
+	return -1
+}
+
+func hasTrailingWordBoundary[S byteSeq](s S, minEnd, maxEnd int) bool {
 	for end := maxEnd; end >= minEnd; end-- {
 		prevWord := isWordChar(s[end-1])
 		nextWord := end < len(s) && isWordChar(s[end])
@@ -137,16 +230,19 @@ func hasTrailingWordBoundary(s string, minEnd, maxEnd int) bool {
 }
 
 func containsJWT(s string) bool {
+	return containsJWTSeq(s)
+}
+
+func containsJWTSeq[S byteSeq](s S) bool {
 	if len(s) < 32 {
 		return false
 	}
 	off := 0
 	for off+32 <= len(s) {
-		idx := strings.Index(s[off:], "eyJ")
-		if idx < 0 {
+		pos := indexJWTPrefix(s, off)
+		if pos < 0 {
 			return false
 		}
-		pos := off + idx
 		if matchJWTAt(s, pos) {
 			return true
 		}
@@ -155,7 +251,7 @@ func containsJWT(s string) bool {
 	return false
 }
 
-func scanBase64URLRun(s string, start int) int {
+func scanBase64URLRun[S byteSeq](s S, start int) int {
 	i := start
 	for i < len(s) && isBase64URLByte(s[i]) {
 		i++
@@ -163,7 +259,7 @@ func scanBase64URLRun(s string, start int) int {
 	return i
 }
 
-func matchJWTAt(s string, pos int) bool {
+func matchJWTAt[S byteSeq](s S, pos int) bool {
 	if pos > 0 && isWordChar(s[pos-1]) {
 		return false
 	}
@@ -172,7 +268,7 @@ func matchJWTAt(s string, pos int) bool {
 		return false
 	}
 	p2 := i + 1
-	if !hasPrefixAt(s, p2, "eyJ") {
+	if !hasPrefixAtSeq(s, p2, "eyJ") {
 		return false
 	}
 	j := scanBase64URLRun(s, p2+3)
@@ -188,6 +284,10 @@ func matchJWTAt(s string, pos int) bool {
 }
 
 func containsAPIKey(s string) bool {
+	return containsAPIKeySeq(s)
+}
+
+func containsAPIKeySeq[S byteSeq](s S) bool {
 	if len(s) < 15 {
 		return false
 	}
@@ -202,30 +302,30 @@ func containsAPIKey(s string) bool {
 	return false
 }
 
-func matchAPIKeyAt(s string, i int) bool {
+func matchAPIKeyAt[S byteSeq](s S, i int) bool {
 	switch s[i] {
 	case 's':
 		return matchSApiKeyAt(s, i)
 	case 'r':
-		if hasPrefixAt(s, i, "rk_live_") || hasPrefixAt(s, i, "rk_test_") {
+		if hasPrefixAtSeq(s, i, "rk_live_") || hasPrefixAtSeq(s, i, "rk_test_") {
 			return matchTokenTail(s, i+8, 10, false, false)
 		}
 	case 'p':
-		if hasPrefixAt(s, i, "pk_live_") {
+		if hasPrefixAtSeq(s, i, "pk_live_") {
 			return matchTokenTail(s, i+8, 10, false, false)
 		}
 	case 'w':
-		if hasPrefixAt(s, i, "whsec_") {
+		if hasPrefixAtSeq(s, i, "whsec_") {
 			return matchTokenTail(s, i+6, 10, false, false)
 		}
 	case 't':
-		if hasPrefixAt(s, i, "tok_live_") {
+		if hasPrefixAtSeq(s, i, "tok_live_") {
 			return matchTokenTail(s, i+9, 10, false, false)
 		}
 	case 'g':
 		return matchGitHubKeyAt(s, i)
 	case 'A':
-		if hasPrefixAt(s, i, "AKIA") || hasPrefixAt(s, i, "ASIA") {
+		if hasPrefixAtSeq(s, i, "AKIA") || hasPrefixAtSeq(s, i, "ASIA") {
 			return matchExactAWSKey(s, i+4)
 		}
 	case 'x':
@@ -234,7 +334,7 @@ func matchAPIKeyAt(s string, i int) bool {
 	return false
 }
 
-func matchSlackKeyAt(s string, i int) bool {
+func matchSlackKeyAt[S byteSeq](s S, i int) bool {
 	if len(s)-i < 15 || s[i+1] != 'o' || s[i+2] != 'x' || s[i+4] != '-' {
 		return false
 	}
@@ -245,21 +345,21 @@ func matchSlackKeyAt(s string, i int) bool {
 	return false
 }
 
-func matchSApiKeyAt(s string, i int) bool {
-	if hasPrefixAt(s, i, "sk-") {
+func matchSApiKeyAt[S byteSeq](s S, i int) bool {
+	if hasPrefixAtSeq(s, i, "sk-") {
 		return matchTokenTail(s, i+3, 16, true, true)
 	}
-	if hasPrefixAt(s, i, "sk_live_") || hasPrefixAt(s, i, "sk_test_") {
+	if hasPrefixAtSeq(s, i, "sk_live_") || hasPrefixAtSeq(s, i, "sk_test_") {
 		return matchTokenTail(s, i+8, 10, false, false)
 	}
-	if hasPrefixAt(s, i, "sec_live_") {
+	if hasPrefixAtSeq(s, i, "sec_live_") {
 		return matchTokenTail(s, i+9, 10, false, false)
 	}
 	return false
 }
 
-func matchGitHubKeyAt(s string, i int) bool {
-	if hasPrefixAt(s, i, "github_pat_") {
+func matchGitHubKeyAt[S byteSeq](s S, i int) bool {
+	if hasPrefixAtSeq(s, i, "github_pat_") {
 		return matchTokenTail(s, i+11, 20, true, false)
 	}
 	if len(s)-i >= 20 && s[i+1] == 'h' && s[i+3] == '_' {
@@ -271,7 +371,7 @@ func matchGitHubKeyAt(s string, i int) bool {
 	return false
 }
 
-func matchTokenTail(s string, start, minLen int, allowUnderscore, allowHyphen bool) bool {
+func matchTokenTail[S byteSeq](s S, start, minLen int, allowUnderscore, allowHyphen bool) bool {
 	end := start
 	for end < len(s) {
 		c := s[end]
@@ -290,7 +390,7 @@ func matchTokenTail(s string, start, minLen int, allowUnderscore, allowHyphen bo
 	return hasTrailingWordBoundary(s, start+minLen, end)
 }
 
-func matchExactAWSKey(s string, start int) bool {
+func matchExactAWSKey[S byteSeq](s S, start int) bool {
 	if start+16 > len(s) {
 		return false
 	}
@@ -303,7 +403,7 @@ func matchExactAWSKey(s string, start int) bool {
 	return start+16 == len(s) || !isWordChar(s[start+16])
 }
 
-func isUUID(s string) bool {
+func isUUID[S byteSeq](s S) bool {
 	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
 		return false
 	}
@@ -318,14 +418,7 @@ func isUUID(s string) bool {
 	return true
 }
 
-func isDateSegment(s string) bool {
-	if len(s) == 8 {
-		return isCompactYMD(s)
-	}
-	return len(s) >= 10 && s[4] == '-' && s[7] == '-' && isISODate(s)
-}
-
-func isCompactYMD(s string) bool {
+func isCompactYMD[S byteSeq](s S) bool {
 	if s[0] != '2' || s[1] != '0' || !isDigitByte(s[2]) || !isDigitByte(s[3]) {
 		return false
 	}
@@ -339,7 +432,7 @@ func isCompactYMD(s string) bool {
 		(s[6] == '3' && (s[7] == '0' || s[7] == '1'))
 }
 
-func isDigitRange(s string, start, end int) bool {
+func isDigitRange[S byteSeq](s S, start, end int) bool {
 	for i := start; i < end; i++ {
 		if !isDigitByte(s[i]) {
 			return false
@@ -348,7 +441,7 @@ func isDigitRange(s string, start, end int) bool {
 	return true
 }
 
-func isISODate(s string) bool {
+func isISODate[S byteSeq](s S) bool {
 	if !isDigitRange(s, 0, 4) || !isDigitRange(s, 5, 7) || !isDigitRange(s, 8, 10) {
 		return false
 	}
@@ -376,7 +469,7 @@ func isISODate(s string) bool {
 	return i == len(s)
 }
 
-func isIPv4(s string) bool {
+func isIPv4[S byteSeq](s S) bool {
 	if len(s) < 7 || len(s) > 15 || !isDigitByte(s[0]) {
 		return false
 	}
@@ -408,7 +501,7 @@ func isIPv4(s string) bool {
 	return parts == 4
 }
 
-func isULID(s string) bool {
+func isULID[S byteSeq](s S) bool {
 	if len(s) != 26 || s[0] < '0' || s[0] > '7' {
 		return false
 	}
@@ -422,21 +515,34 @@ func isULID(s string) bool {
 	return true
 }
 
-func looksLikeEmail(s string) bool {
-	at := strings.IndexByte(s, '@')
+func looksLikeEmail[S byteSeq](s S) bool {
+	at := -1
+	lastDot := -1
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case ' ', '/', ':':
+			return false
+		case '@':
+			if at < 0 {
+				at = i
+			}
+		case '.':
+			if at >= 0 {
+				lastDot = i
+			}
+		}
+	}
 	if at <= 0 || at >= len(s)-3 {
 		return false
 	}
-	domain := s[at+1:]
-	dot := strings.LastIndexByte(domain, '.')
-	return dot > 0 && dot < len(domain)-1 && !strings.ContainsAny(s, " /:")
+	return lastDot > at+1 && lastDot < len(s)-1
 }
 
-func isAllDigits(s string) bool {
+func isAllDigits[S byteSeq](s S) bool {
 	return len(s) > 0 && isDigitRange(s, 0, len(s))
 }
 
-func isAllHex(s string) bool {
+func isAllHex[S byteSeq](s S) bool {
 	hasDigit := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -449,8 +555,9 @@ func isAllHex(s string) bool {
 	return hasDigit
 }
 
-func isHighEntropyToken(s string) bool {
+func isHighEntropyToken[S byteSeq](s S) bool {
 	var hasUpper, hasLower, hasDigit bool
+	var underscores, hyphens int
 	var freq [256]int
 	for i := 0; i < len(s); i++ {
 		c := s[i]
@@ -464,7 +571,11 @@ func isHighEntropyToken(s string) bool {
 			hasLower = true
 		case c >= '0' && c <= '9':
 			hasDigit = true
-		case c == '-' || c == '_' || c == '+' || c == '=':
+		case c == '_':
+			underscores++
+		case c == '-':
+			hyphens++
+		case c == '+' || c == '=':
 		default:
 			return false
 		}
@@ -475,7 +586,7 @@ func isHighEntropyToken(s string) bool {
 		return false
 	}
 	// Do not collapse snake_case or kebab-case readable identifiers like `user_profile_settings_cache`.
-	if !hasDigit && (strings.Count(s, "_") >= 2 || strings.Count(s, "-") >= 2) {
+	if !hasDigit && (underscores >= 2 || hyphens >= 2) {
 		return false
 	}
 	var entropy float64

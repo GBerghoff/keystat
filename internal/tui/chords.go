@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +109,34 @@ func (m Model) openProfilesOverlay() Model {
 	return m
 }
 
+var profileSwitchStrippedEnv = map[string]bool{
+	"KEYSTAT_URL":      true,
+	"REDIS_URL":        true,
+	"VALKEY_URL":       true,
+	"REDISCLI_AUTH":    true,
+	"KEYSTAT_PASSWORD": true,
+	"REDIS_PASSWORD":   true,
+	"VALKEY_PASSWORD":  true,
+}
+
+func profileSwitchEnvLookup(cfg *config.File, name string, base func(string) (string, bool)) func(string) (string, bool) {
+	var passwordEnv string
+	if cfg != nil {
+		if prof, ok := cfg.Profiles[name]; ok {
+			passwordEnv = strings.TrimSpace(prof.PasswordEnv)
+		}
+	}
+	return func(key string) (string, bool) {
+		if profileSwitchStrippedEnv[key] {
+			if passwordEnv != "" && key == passwordEnv && key != "KEYSTAT_URL" && key != "REDIS_URL" && key != "VALKEY_URL" {
+				return base(key)
+			}
+			return "", false
+		}
+		return base(key)
+	}
+}
+
 func (m Model) switchToProfile(name string) (Model, tea.Cmd) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -119,10 +148,10 @@ func (m Model) switchToProfile(name string) (Model, tea.Cmd) {
 		m.overlay = OverlayNone
 		return m, nil
 	}
-	target, err := config.Resolve(cfg, config.Overrides{
+	target, err := config.ResolveWithLookup(cfg, config.Overrides{
 		ProfileName: name,
 		AllowWrite:  false,
-	})
+	}, profileSwitchEnvLookup(cfg, name, os.LookupEnv))
 	if err != nil {
 		m.errMsg = "Resolve profile: " + redact.SanitizeInline(err.Error())
 		m.overlay = OverlayNone
@@ -174,6 +203,10 @@ func (m Model) switchToProfile(name string) (Model, tea.Cmd) {
 	m.prevPoll = pollDeltaBaseline{}
 	m.liveStats = liveDeltaStats{}
 	m.streamInspectCache = map[string]*client.KeyInspection{}
+	m.filters = make(map[ViewID]string)
+	m.filterEditor.Clear()
+	m.filterRevert = ""
+	m.cache = &viewCache{}
 	m.navStack = nil
 	m.pendingWriteArgs = nil
 	m.pendingWriteRedacted = ""

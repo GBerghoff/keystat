@@ -1040,3 +1040,215 @@ func TestPubSubFootprintAndSlotAssignmentSkew(t *testing.T) {
 		t.Fatalf("expected critical PUBSUB_PATTERN_FANOUT at >=5000 patterns, got %+v", repCrit.Findings)
 	}
 }
+
+func TestTwoShardAndZeroMedianShardSkew(t *testing.T) {
+	t.Run("two_shard_keys_500_vs_50000_is_critical", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, TotalKeys: 500, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, TotalKeys: 50000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if !hasFinding(rep.Findings, "SHARD_SKEW", SeverityCritical) {
+			t.Fatalf("expected critical SHARD_SKEW for 500 vs 50000 keys, got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("two_shard_keys_0_vs_50000_is_critical", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, TotalKeys: 0, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, TotalKeys: 50000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if !hasFinding(rep.Findings, "SHARD_SKEW", SeverityCritical) {
+			t.Fatalf("expected critical SHARD_SKEW for 0 vs 50000 keys, got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("two_shard_memory_32mib_vs_256mib_is_critical", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, Info: client.ServerInfo{UsedMemory: 32 * mib, MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, Info: client.ServerInfo{UsedMemory: 256 * mib, MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if !hasFinding(rep.Findings, "SHARD_SKEW", SeverityCritical) {
+			t.Fatalf("expected critical SHARD_SKEW for 32 MiB vs 256 MiB, got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("two_shard_moderate_skew_is_warning_and_balanced_is_clean", func(t *testing.T) {
+		warnRep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, TotalKeys: 10000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, TotalKeys: 30000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if !hasFinding(warnRep.Findings, "SHARD_SKEW", SeverityWarning) {
+			t.Fatalf("expected warning SHARD_SKEW for 10k vs 30k keys, got %+v", warnRep.Findings)
+		}
+
+		okRep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, TotalKeys: 20000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, TotalKeys: 25000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if hasFinding(okRep.Findings, "SHARD_SKEW", "") {
+			t.Fatalf("did not expect SHARD_SKEW for balanced 20k vs 25k cluster, got %+v", okRep.Findings)
+		}
+	})
+
+	t.Run("three_shard_zero_median_skew", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "cluster",
+				Nodes: []client.NodeSnapshot{
+					{Addr: "10.0.0.1:6379", Role: "primary", ShardIndex: 0, TotalKeys: 0, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.2:6379", Role: "primary", ShardIndex: 1, TotalKeys: 0, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+					{Addr: "10.0.0.3:6379", Role: "primary", ShardIndex: 2, TotalKeys: 50000, Info: client.ServerInfo{MaxMemory: 512 * mib}},
+				},
+			},
+		})
+		if !hasFinding(rep.Findings, "SHARD_SKEW", SeverityWarning) {
+			t.Fatalf("expected SHARD_SKEW warning for 0/0/50000 3-shard cluster, got %+v", rep.Findings)
+		}
+	})
+}
+
+func TestVolatilePolicyLowTTLOOMRisk(t *testing.T) {
+	mkTopo := func(policy string, usedPct int64, keys, expires int64) *client.Topology {
+		return &client.Topology{
+			Mode: "standalone",
+			Nodes: []client.NodeSnapshot{{
+				Addr:      "10.0.0.1:6379",
+				Role:      "primary",
+				TotalKeys: keys,
+				Info: client.ServerInfo{
+					Engine:          "valkey",
+					Version:         "8.1.0",
+					UsedMemory:      usedPct * mib,
+					MaxMemory:       100 * mib,
+					MaxMemoryPolicy: policy,
+					Keyspace:        map[int]client.DBKeyspace{0: {Keys: keys, Expires: expires}},
+				},
+			}},
+		}
+	}
+
+	warnRep := EvaluateSnapshot(SnapshotInput{Topology: mkTopo("volatile-lru", 86, 1000, 10)})
+	if !hasFinding(warnRep.Findings, "VOLATILE_POLICY_NO_TTL_OOM", SeverityWarning) {
+		t.Fatalf("expected VOLATILE_POLICY_NO_TTL_OOM warning at 86%% with 1%% TTLs, got %+v", warnRep.Findings)
+	}
+
+	critRep := EvaluateSnapshot(SnapshotInput{Topology: mkTopo("volatile-lfu", 92, 5000, 0)})
+	if !hasFinding(critRep.Findings, "VOLATILE_POLICY_NO_TTL_OOM", SeverityCritical) {
+		t.Fatalf("expected VOLATILE_POLICY_NO_TTL_OOM critical at 92%% with 0%% TTLs, got %+v", critRep.Findings)
+	}
+
+	safeRep := EvaluateSnapshot(SnapshotInput{Topology: mkTopo("volatile-ttl", 92, 5000, 500)})
+	if hasFinding(safeRep.Findings, "VOLATILE_POLICY_NO_TTL_OOM", "") {
+		t.Fatalf("did not expect VOLATILE_POLICY_NO_TTL_OOM when 10%% of keys have TTLs, got %+v", safeRep.Findings)
+	}
+}
+
+func TestAlternativeEngineAndServerlessGuards(t *testing.T) {
+	t.Run("dragonfly_suppresses_jemalloc_fork_and_unbounded_without_host_ram", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "standalone",
+				Nodes: []client.NodeSnapshot{{
+					Addr: "10.0.0.1:6379",
+					Role: "primary",
+					Info: client.ServerInfo{
+						Engine:                "dragonfly",
+						Version:               "1.25.0",
+						UsedMemory:            128 * mib,
+						MaxMemory:             0,
+						TotalSystemMemory:     0,
+						MemFragmentationRatio: 0.72,
+						AOFEnabled:            true,
+						Raw:                   map[string]string{"dragonfly_version": "1.25.0"},
+					},
+				}},
+			},
+		})
+		for _, code := range []string{"MEMORY_SWAP_DETECTED", "HIGH_MEM_FRAGMENTATION", "FORK_COW_OOM_RISK", "UNBOUNDED_MAXMEMORY"} {
+			if hasFinding(rep.Findings, code, "") {
+				t.Errorf("Dragonfly should suppress %s, got %+v", code, rep.Findings)
+			}
+		}
+	})
+
+	t.Run("serverless_proxy_suppresses_swap_fork_and_unbounded_maxmemory", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "serverless",
+				Nodes: []client.NodeSnapshot{{
+					Addr: "cache.serverless.internal:6379",
+					Role: "primary",
+					Info: client.ServerInfo{
+						Engine:                "redis",
+						Version:               "7.2.0-serverless",
+						Mode:                  "serverless",
+						UsedMemory:            200 * mib,
+						MaxMemory:             0,
+						TotalSystemMemory:     0,
+						MemFragmentationRatio: 0.65,
+						AOFEnabled:            true,
+						Raw:                   map[string]string{"redis_version": "7.2.0-serverless", "os": "ElastiCache Serverless"},
+					},
+				}},
+			},
+		})
+		for _, code := range []string{"MEMORY_SWAP_DETECTED", "FORK_COW_OOM_RISK", "UNBOUNDED_MAXMEMORY"} {
+			if hasFinding(rep.Findings, code, "") {
+				t.Errorf("serverless proxy should suppress %s, got %+v", code, rep.Findings)
+			}
+		}
+	})
+
+	t.Run("kvrocks_suppresses_swap_and_fork_cow", func(t *testing.T) {
+		rep := EvaluateSnapshot(SnapshotInput{
+			Topology: &client.Topology{
+				Mode: "standalone",
+				Nodes: []client.NodeSnapshot{{
+					Addr: "10.0.0.2:6666",
+					Role: "primary",
+					Info: client.ServerInfo{
+						Engine:                "kvrocks",
+						Version:               "2.10.0",
+						UsedMemory:            128 * mib,
+						MaxMemory:             0,
+						TotalSystemMemory:     200 * mib,
+						MemFragmentationRatio: 0.50,
+						AOFEnabled:            true,
+						Raw:                   map[string]string{"kvrocks_version": "2.10.0"},
+					},
+				}},
+			},
+			Config: map[string]string{"save": "900 1"},
+		})
+		for _, code := range []string{"MEMORY_SWAP_DETECTED", "FORK_COW_OOM_RISK"} {
+			if hasFinding(rep.Findings, code, "") {
+				t.Errorf("Kvrocks should suppress %s, got %+v", code, rep.Findings)
+			}
+		}
+	})
+}

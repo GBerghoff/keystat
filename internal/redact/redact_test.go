@@ -216,6 +216,7 @@ func TestIsSensitiveFieldName(t *testing.T) {
 		"authorization", "cookie", "set-cookie", "x-api-key",
 		"apiKey", "accessToken", "clientSecret", "stripeKey", "X-API-Key",
 		"APIKey", "JWTSecret", "dbPassword", "oauth_refresh_token",
+		"pass", "db_pass", "redis_pass", "authPass", "user_pwd", "smtp-pwd",
 	}
 	for _, name := range sensitive {
 		if !IsSensitiveFieldName(name) {
@@ -229,6 +230,7 @@ func TestIsSensitiveFieldName(t *testing.T) {
 		"completion_tokens", "next_page_token_len", "key_count",
 		"nextPageTokenLen", "totalTokens", "maxTokens", "keyCount",
 		"next_page_token", "cursor_token",
+		"bypass", "compass", "passwordless", "passport", "pass_count",
 	}
 	for _, name := range benign {
 		if IsSensitiveFieldName(name) {
@@ -372,6 +374,11 @@ func TestCollapseKeyPatternAllPlaceholdersAndFastPath(t *testing.T) {
 				t.Errorf("CollapseKeyPattern(%q) = (%q, %v), want (%q, %v)",
 					tc.key, gotPat, gotCollapsed, tc.wantPattern, tc.wantCollapsed)
 			}
+			buf, bufCollapsed := AppendCollapsedKeyPattern(nil, []byte(tc.key))
+			if string(buf) != tc.wantPattern || bufCollapsed != tc.wantCollapsed {
+				t.Errorf("AppendCollapsedKeyPattern(%q) = (%q, %v), want (%q, %v)",
+					tc.key, string(buf), bufCollapsed, tc.wantPattern, tc.wantCollapsed)
+			}
 		})
 	}
 }
@@ -383,14 +390,18 @@ func TestRedactStringPreScreenEdgeCases(t *testing.T) {
 		secret string
 	}{
 		{"pwd=x", "x"},
+		{"db_pass=hunter2", "hunter2"},
 		{"Bearer tok123", "tok123"},
 		{"Basic dXNlcjpwYXNz", "dXNlcjpwYXNz"},
+		{"Authorization: AWS4-HMAC-SHA256 cred-abc-123", "cred-abc-123"},
+		{"Authorization : ApiKey secret-key-99", "secret-key-99"},
 		{"AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"},
 		{"ASIAIOSFODNN7EXAMPLE", "ASIAIOSFODNN7EXAMPLE"},
 		{"eyJhbGciOiJ.eyJzdWIiOiJ.abcdefgh1234", "eyJhbGciOiJ"},
 		{"whsec_1234567890", "whsec_1234567890"},
 		{"xoxb-1234567890", "xoxb-1234567890"},
 		{`{"pwd":"abc"}`, "abc"},
+		{`{"db_pass":"hunter2"}`, "hunter2"},
 		{"redis://u:secret@127.0.0.1:6379/0", "secret"},
 	}
 	for _, tc := range mustRedact {
@@ -406,6 +417,8 @@ func TestRedactStringPreScreenEdgeCases(t *testing.T) {
 		"feature_flags:user_checkout_experiment_enabled",
 		"sess:v2:550e8400-e29b-41d4-a716-446655440000",
 		"ratelimit:192.168.1.42:1734620400",
+		"GET user:1001",
+		"127.0.0.1:6379 ok",
 		"abc",
 		"foo:sk-123",
 		"user_ghp_short",
@@ -460,5 +473,34 @@ func BenchmarkRedactString_CleanKey(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = RedactString(keys[i%len(keys)])
+	}
+}
+
+func BenchmarkRedactString_CommandWithColon(b *testing.B) {
+	inputs := []string{
+		"GET user:1001",
+		"127.0.0.1:6379 ok",
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = RedactString(inputs[i%len(inputs)])
+	}
+}
+
+func BenchmarkAppendCollapsedKeyPattern(b *testing.B) {
+	keys := [][]byte{
+		[]byte("sess:v2:550e8400-e29b-41d4-a716-446655440000"),
+		[]byte("ratelimit:192.168.1.42:1734620400"),
+		[]byte("config:feature:flags"),
+		[]byte("tenant:{98412}:cart:01ARZ3NDEKTSV4RRFFQ69G5FAV"),
+		[]byte("metrics:2025-12-31:orders"),
+		[]byte("feature_flags:user_checkout_experiment_enabled"),
+	}
+	buf := make([]byte, 0, 128)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf, _ = AppendCollapsedKeyPattern(buf[:0], keys[i%len(keys)])
 	}
 }

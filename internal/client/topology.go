@@ -70,6 +70,7 @@ func (c *Client) discoverStandaloneTopology(ctx context.Context, primaryAddr str
 	nodes := make([]NodeSnapshot, 1+len(replicas))
 	nodes[0] = primarySnap
 
+	peerTimeout := peerProbeTimeout(c.target.Timeout, seedRTTFromSnapshot(primarySnap))
 	sem := make(chan struct{}, maxConcurrentProbes)
 	var wg sync.WaitGroup
 	for i, rep := range replicas {
@@ -104,7 +105,9 @@ func (c *Client) discoverStandaloneTopology(ctx context.Context, primaryAddr str
 				}
 				return
 			}
-			snap = c.probeNode(ctx, r.addr, true)
+			peerCtx, cancel := context.WithTimeout(ctx, peerTimeout)
+			snap = c.probeNode(peerCtx, r.addr, true)
+			cancel()
 			snap.Role = "replica"
 			snap.ShardIndex = 0
 			if snap.LinkState == "" {
@@ -177,7 +180,7 @@ func (c *Client) fetchClusterNodes(ctx context.Context, primaryAddr string, topo
 	}
 	if len(nodes) == 0 {
 		if slotsVal, err := c.DoOnAddr(ctx, primaryAddr, false, "CLUSTER", "SLOTS"); err == nil {
-			nodes = parseClusterSlots(slotsVal)
+			nodes = parseClusterSlots(slotsVal, c.target.TLS)
 		} else {
 			slotsErr = err
 		}
@@ -203,6 +206,7 @@ func (c *Client) fetchClusterNodes(ctx context.Context, primaryAddr string, topo
 }
 
 func (c *Client) probeClusterNodesConcurrent(ctx context.Context, primaryAddr string, primarySnap NodeSnapshot, nodes []NodeSnapshot) {
+	peerTimeout := peerProbeTimeout(c.target.Timeout, seedRTTFromSnapshot(primarySnap))
 	sem := make(chan struct{}, maxConcurrentProbes)
 	var wg sync.WaitGroup
 	for i := range nodes {
@@ -230,7 +234,9 @@ func (c *Client) probeClusterNodesConcurrent(ctx context.Context, primaryAddr st
 				nodes[idx].rawErr = err
 				return
 			}
-			probed := c.probeNode(ctx, addr, isRep)
+			peerCtx, cancel := context.WithTimeout(ctx, peerTimeout)
+			probed := c.probeNode(peerCtx, addr, isRep)
+			cancel()
 			nodes[idx].PingRTTMillis = probed.PingRTTMillis
 			nodes[idx].Info = probed.Info
 			nodes[idx].TotalKeys = probed.TotalKeys
@@ -241,22 +247,51 @@ func (c *Client) probeClusterNodesConcurrent(ctx context.Context, primaryAddr st
 	wg.Wait()
 }
 
+func seedRTTFromSnapshot(snap NodeSnapshot) time.Duration {
+	if snap.PingRTTMillis <= 0 {
+		return 0
+	}
+	return max(time.Microsecond, time.Duration(snap.PingRTTMillis*float64(time.Millisecond)))
+}
+
+func peerProbeTimeout(baseTimeout, seedRTT time.Duration) time.Duration {
+	if baseTimeout <= 0 {
+		baseTimeout = defaultTimeout
+	}
+	var budget time.Duration
+	switch {
+	case seedRTT <= 0:
+		budget = 500 * time.Millisecond
+	case seedRTT > 100*time.Millisecond:
+		budget = max(1200*time.Millisecond, 6*seedRTT)
+	default:
+		budget = max(350*time.Millisecond, 6*seedRTT)
+	}
+	return min(baseTimeout, budget)
+}
+
 func (c *Client) probeNode(ctx context.Context, addr string, readOnlyReplica bool) NodeSnapshot {
 	snap := NodeSnapshot{Addr: addr}
 
 	// Run INFO first so the TCP/TLS/AUTH/SELECT/READONLY handshake warms the pooled
 	// connection before measuring wire PING round-trip latency.
+	infoStart := time.Now()
 	infoVal, err := c.DoOnAddr(ctx, addr, readOnlyReplica, "INFO")
 	if err != nil {
 		snap.Err = err.Error()
 		snap.rawErr = err
 		return snap
 	}
+	infoRTTMillis := float64(time.Since(infoStart).Microseconds()) / 1000.0
 	snap.Info = ParseInfo(infoVal.AsString())
 	snap.TotalKeys = snap.Info.TotalKeys()
 
 	start := time.Now()
 	if _, err := c.DoOnAddr(ctx, addr, readOnlyReplica, "PING"); err != nil {
+		if isCommandRestricted(err) {
+			snap.PingRTTMillis = infoRTTMillis
+			return snap
+		}
 		snap.Err = err.Error()
 		snap.rawErr = err
 		return snap
@@ -380,7 +415,7 @@ func parseFlatSlotRanges(v resp.Value) []SlotRange {
 	return ranges
 }
 
-func parseClusterSlots(val resp.Value) []NodeSnapshot {
+func parseClusterSlots(val resp.Value, useTLS bool) []NodeSnapshot {
 	entries, ok := val.AsSlice()
 	if !ok || len(entries) == 0 {
 		return nil
@@ -403,7 +438,7 @@ func parseClusterSlots(val resp.Value) []NodeSnapshot {
 		if !okS || !okE || start < 0 || end < start || end >= totalHashSlots {
 			continue
 		}
-		pAddr, pID := parseSlotEndpoint(elems[2])
+		pAddr, pID := parseSlotEndpoint(elems[2], useTLS)
 		if pAddr == "" {
 			continue
 		}
@@ -426,7 +461,7 @@ func parseClusterSlots(val resp.Value) []NodeSnapshot {
 		agg.primary.SlotCount += sr.End - sr.Start + 1
 
 		for _, repVal := range elems[3:] {
-			rAddr, rID := parseSlotEndpoint(repVal)
+			rAddr, rID := parseSlotEndpoint(repVal, useTLS)
 			if rAddr == "" {
 				continue
 			}
@@ -455,20 +490,44 @@ func parseClusterSlots(val resp.Value) []NodeSnapshot {
 	return out
 }
 
-func parseSlotEndpoint(v resp.Value) (addr, id string) {
+func parseSlotEndpoint(v resp.Value, useTLS bool) (addr, id string) {
 	elems, ok := v.AsSlice()
 	if !ok || len(elems) < 2 {
 		return "", ""
 	}
-	host := elems[0].AsString()
-	port := elems[1].AsString()
-	if host == "" || port == "" {
+	ip := strings.TrimSpace(elems[0].AsString())
+	port := strings.TrimSpace(elems[1].AsString())
+	if port == "" {
 		return "", ""
 	}
 	if len(elems) >= 3 {
-		id = elems[2].AsString()
+		id = strings.TrimSpace(elems[2].AsString())
+	}
+	hostname := extractSlotMetadataHostname(elems)
+	host := ip
+	if hostname != "" && (ip == "" || useTLS) {
+		host = hostname
+	}
+	if host == "" {
+		return "", ""
 	}
 	return net.JoinHostPort(host, port), id
+}
+
+func extractSlotMetadataHostname(elems []resp.Value) string {
+	if len(elems) < 4 {
+		return ""
+	}
+	meta, ok := elems[3].AsStringMap()
+	if !ok {
+		return ""
+	}
+	for k, mv := range meta {
+		if strings.EqualFold(strings.TrimSpace(k), "hostname") {
+			return strings.TrimSpace(mv.AsString())
+		}
+	}
+	return ""
 }
 
 func parseClusterNodes(raw string, useTLS bool) (nodes []NodeSnapshot, migrating, importing int) {

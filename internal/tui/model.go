@@ -1340,8 +1340,13 @@ func (m Model) viewKeyAccessors(v ViewID) (total int, keyAt func(int) string, fi
 		rows := m.filteredSlowlog()
 		return len(rows), func(i int) string { return slowlogEntityKey(rows[i]) }, nil
 	case ViewClients:
-		rows := m.filteredClients()
-		return len(rows), func(i int) string { return clientEntityKey(rows[i]) }, nil
+		rows, idxMap := m.getFilteredClients()
+		return len(rows), func(i int) string { return clientEntityKey(rows[i]) }, func(k string) int {
+			if idx, ok := idxMap[k]; ok {
+				return idx
+			}
+			return -1
+		}
 	default:
 		return 0, func(int) string { return "" }, nil
 	}

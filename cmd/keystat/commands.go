@@ -16,6 +16,7 @@ import (
 	"github.com/GBerghoff/keystat/internal/diff"
 	"github.com/GBerghoff/keystat/internal/doctor"
 	"github.com/GBerghoff/keystat/internal/exitcode"
+	"github.com/GBerghoff/keystat/internal/model"
 	"github.com/GBerghoff/keystat/internal/rdb"
 	"github.com/GBerghoff/keystat/internal/render"
 	"github.com/GBerghoff/keystat/internal/scan"
@@ -393,7 +394,10 @@ func newPrefixesCmd(app *cliApp) *cobra.Command {
 	return cmd
 }
 
-var analyzeRDBFile = rdb.AnalyzeFile
+var (
+	analyzeRDBFile   = rdb.AnalyzeFile
+	analyzeRDBReader = rdb.Analyze
+)
 
 func newRDBCmd(app *cliApp) *cobra.Command {
 	var (
@@ -405,13 +409,17 @@ func newRDBCmd(app *cliApp) *cobra.Command {
 		includeExpired bool
 	)
 	cmd := &cobra.Command{
-		Use:   "rdb <file>",
-		Short: "Analyze an offline RDB snapshot without connecting to a live server",
+		Use:   "rdb <file|->",
+		Short: "Analyze an offline .rdb, .rdb.gz, or stdin ('-') RDB snapshot without connecting to a live server",
+		Long:  "Stream and analyze an offline Redis or Valkey RDB snapshot from a .rdb file, gzip-compressed .rdb.gz file, or '-' (stdin) without connecting to a live server.",
 		Args:  exactOneArg(),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			mode, err := app.outputMode()
 			if err != nil {
 				return err
+			}
+			if isTargetURLArg(args[0]) {
+				return exitcode.New(exitcode.BadRequest, "rdb analyzes an offline .rdb/.rdb.gz file or '-' for stdin; use 'keystat prefixes -u <url>' to profile a live server", nil)
 			}
 			if err := validateSortBy(sortBy); err != nil {
 				return err
@@ -424,14 +432,20 @@ func newRDBCmd(app *cliApp) *cobra.Command {
 			if !cmd.Flags().Changed("db") && app.root.PersistentFlags().Changed("db") {
 				effectiveDB = app.flags.db
 			}
-			rep, err := analyzeRDBFile(args[0], rdb.Options{
+			opts := rdb.Options{
 				Pattern:        strings.TrimSpace(pattern),
 				DB:             effectiveDB,
 				SortBy:         strings.ToLower(strings.TrimSpace(sortBy)),
 				TopN:           top,
 				TopKeysN:       topKeysN,
 				IncludeExpired: includeExpired,
-			})
+			}
+			var rep *model.PrefixReport
+			if args[0] == "-" {
+				rep, err = analyzeRDBReader(app.rt.stdin, "stdin", opts)
+			} else {
+				rep, err = analyzeRDBFile(args[0], opts)
+			}
 			if err != nil {
 				return err
 			}
@@ -559,14 +573,18 @@ func newSlowlogCmd(app *cliApp) *cobra.Command {
 		Args:  noArgs(),
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return app.runWithClient(cmd, func(ctx context.Context, c *client.Client, mode outputMode) error {
-				entries, err := c.Slowlog(ctx, limit)
+				topo, err := c.DiscoverTopology(ctx)
+				if err != nil {
+					return err
+				}
+				entries, err := c.SlowlogWithTopology(ctx, topo, limit)
 				if err != nil {
 					return err
 				}
 				if entries == nil {
 					entries = []client.SlowlogEntry{}
 				}
-				latency, latErr := c.LatencyEvents(ctx)
+				latency, latErr := c.LatencyEventsWithTopology(ctx, topo)
 				if latErr != nil {
 					if exitcode.CodeOf(latErr) == exitcode.Connection {
 						return latErr
@@ -744,7 +762,26 @@ var diffAdHocStrippedEnv = map[string]bool{
 	"REDIS_PASSWORD":   true,
 	"REDISCLI_AUTH":    true,
 	"KEYSTAT_USER":     true,
+	"VALKEY_USER":      true,
+	"REDIS_USER":       true,
 	"KEYSTAT_INSECURE": true,
+	"REDIS_INSECURE":   true,
+	"VALKEY_INSECURE":  true,
+	"KEYSTAT_TLS":      true,
+	"REDIS_TLS":        true,
+	"VALKEY_TLS":       true,
+	"KEYSTAT_CACERT":   true,
+	"REDIS_CACERT":     true,
+	"VALKEY_CACERT":    true,
+	"KEYSTAT_CERT":     true,
+	"REDIS_CERT":       true,
+	"VALKEY_CERT":      true,
+	"KEYSTAT_KEY":      true,
+	"REDIS_KEY":        true,
+	"VALKEY_KEY":       true,
+	"KEYSTAT_SNI":      true,
+	"REDIS_SNI":        true,
+	"VALKEY_SNI":       true,
 }
 
 func (a *cliApp) openDiffClient(cfg *config.File, baseOv config.Overrides, spec string) (*client.Client, string, string, error) {

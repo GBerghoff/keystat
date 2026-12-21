@@ -2,6 +2,8 @@
 package rdb
 
 import (
+	"bufio"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -33,8 +35,11 @@ type Options struct {
 	Now            time.Time // reference time for expiry checks (defaults to RDB ctime AUX or time.Now())
 }
 
-// AnalyzeFile opens the RDB file at path and streams its contents into a PrefixReport.
+// AnalyzeFile opens the RDB file at path (or os.Stdin when path is "-") and streams its contents into a PrefixReport.
 func AnalyzeFile(path string, opts Options) (*model.PrefixReport, error) {
+	if path == "-" {
+		return Analyze(os.Stdin, "stdin", opts)
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, exitcode.New(exitcode.BadRequest, fmt.Sprintf("open RDB file %q", path), err)
@@ -43,7 +48,7 @@ func AnalyzeFile(path string, opts Options) (*model.PrefixReport, error) {
 	return Analyze(f, path, opts)
 }
 
-// Analyze streams an RDB snapshot from r and aggregates keyspace statistics into a PrefixReport.
+// Analyze streams an RDB snapshot (raw or gzip-compressed) from r and aggregates keyspace statistics into a PrefixReport.
 func Analyze(r io.Reader, targetName string, opts Options) (*model.PrefixReport, error) {
 	if r == nil {
 		return nil, exitcode.New(exitcode.BadRequest, "nil RDB reader", nil)
@@ -54,12 +59,26 @@ func Analyze(r io.Reader, targetName string, opts Options) (*model.PrefixReport,
 		now = start
 	}
 
-	sr := newStreamReader(r)
+	br, ok := r.(*bufio.Reader)
+	if !ok {
+		br = bufio.NewReaderSize(r, readBufSize)
+	}
+	if magic, err := br.Peek(2); err == nil && len(magic) == 2 && magic[0] == 0x1f && magic[1] == 0x8b {
+		gz, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, exitcode.New(exitcode.BadRequest, "invalid gzip RDB stream", err)
+		}
+		defer func() { _ = gz.Close() }()
+		br = bufio.NewReaderSize(gz, readBufSize)
+	}
+
+	sr := newStreamReader(br)
 	ver, isValkey, err := readHeader(sr)
 	if err != nil {
 		return nil, err
 	}
 	sr.isValkeyRDB = isValkey
+	sr.isValkey = isValkey
 
 	agg := newAggregator(opts, now)
 	agg.rdbVersion = ver
@@ -157,6 +176,9 @@ func handleOpcode(sr *streamReader, agg *aggregator, ps *parseState, op byte) er
 			return err
 		}
 		agg.recordAux(k, v)
+		if agg.engine == "valkey" {
+			sr.isValkey = true
+		}
 		return nil
 	case opSelectDB:
 		dbNum, err := sr.readPlainLength("SELECTDB index")
@@ -255,7 +277,7 @@ func skipSlotImport(sr *streamReader) error {
 }
 
 func handleKeyValue(sr *streamReader, agg *aggregator, ps *parseState, valueType byte) error {
-	key, err := sr.readKeyOrAuxString("key")
+	key, err := sr.readKeyBytes("key")
 	if err != nil {
 		return err
 	}
@@ -267,7 +289,7 @@ func handleKeyValue(sr *streamReader, agg *aggregator, ps *parseState, valueType
 		db:         ps.currentDB,
 		rawKey:     key,
 		redisType:  redisType,
-		memBytes:   keyMemoryBytes(len(key), ps.hasExpire, valBytes),
+		memBytes:   keyMemoryBytes(len(key), ps.hasExpire, sr.isValkey, valBytes),
 		elements:   elements,
 		hasExpire:  ps.hasExpire,
 		expireAtMs: ps.expireAtMs,

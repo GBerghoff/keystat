@@ -46,18 +46,20 @@ keystat doctor redis://localhost:6379 -s
 # Live window throughput, cache hit-rate delta vs lifetime, and per-node PING RTT
 keystat stat
 
-# Sample hot keys and prefixes via LFU OBJECT FREQ or active IDLETIME fallback
-keystat hotkeys
+# Sample hot keys and prefixes via LFU OBJECT FREQ or active IDLETIME fallback (use -u <url> to set target)
+keystat hotkeys -u valkey://localhost:6379
 
-# Sample prefix memory, TTL expiry buckets, and top largest keys (prefers replicas)
-keystat prefixes
+# Sample prefix memory, TTL expiry buckets, and top largest keys (prefers replicas; use -u <url> to set target)
+keystat prefixes -u valkey://localhost:6379
 
-# Stream an offline RDB snapshot from disk (Redis RDB v6-v12 and Valkey 9 VALKEY080)
+# Stream an offline RDB snapshot from disk, .rdb.gz, or stdin (Redis RDB v6-v12 and Valkey 9 VALKEY080)
 keystat rdb ./dump.rdb
+keystat rdb ./dump.rdb.gz
+gzip -dc dump.rdb.gz | keystat rdb -
 
-# Inspect a single key, stream consumer groups, or cross-environment drift
+# Inspect a single key, stream consumer groups, or cross-environment drift (order-preserving ACL diff, INFO fallback under -NOPERM)
 keystat inspect session:9f82c1
-keystat streams
+keystat streams -u valkey://localhost:6379
 keystat diff staging prod --prefixes
 
 # Save a connection profile backed by an environment variable

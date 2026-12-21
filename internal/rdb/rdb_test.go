@@ -3,6 +3,7 @@ package rdb
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -1583,7 +1584,7 @@ func TestTTLBucketsAndTopKeys(t *testing.T) {
 	// NoTTL keys (including two equal-size keys for tie-breaker check and a secret key)
 	b.writeKVString("tie:beta", strings.Repeat("a", 500))
 	b.writeKVString("tie:alpha", strings.Repeat("b", 500))
-	b.writeKVString("secret:sk_live_1234567890abcdef", strings.Repeat("s", 1200))
+	b.writeKVString("secret:sk_live_1234567890abcdef", strings.Repeat("s", 6000))
 
 	// Under5m: 2m (120s)
 	b.writeExpireMS(uint64(now.Add(2 * time.Minute).UnixMilli()))
@@ -1592,7 +1593,7 @@ func TestTTLBucketsAndTopKeys(t *testing.T) {
 	b.writeLen(4)
 	for i := range 4 {
 		b.writeString(fmt.Sprintf("field_%d", i))
-		b.writeString(strings.Repeat("v", 500))
+		b.writeString(strings.Repeat("v", 2000))
 	}
 
 	// Under1h: exact 5m boundary + 30m
@@ -1649,11 +1650,11 @@ func TestTTLBucketsAndTopKeys(t *testing.T) {
 	if len(rep.TopKeys) != 10 {
 		t.Fatalf("expected 10 TopKeys (all keys < default 15), got %d", len(rep.TopKeys))
 	}
-	// Largest key is big:hash:1 (4 fields * ~500B > 2000B)
+	// Largest key is big:hash:1 (4 fields * ~2000B > 8000B)
 	if rep.TopKeys[0].Key != "big:hash:1" || rep.TopKeys[0].Type != "hash" || rep.TopKeys[0].Elements != 4 || rep.TopKeys[0].PTTLMs != 120_000 || rep.TopKeys[0].DB != 0 {
 		t.Fatalf("unexpected TopKeys[0]: %+v", rep.TopKeys[0])
 	}
-	// Second largest is secret key (~1200B) and MUST be redacted
+	// Second largest is secret key (~6000B) and MUST be redacted
 	if strings.Contains(rep.TopKeys[1].Key, "sk_live_") || !strings.Contains(rep.TopKeys[1].Key, "[REDACTED]") || rep.TopKeys[1].PTTLMs != -1 {
 		t.Fatalf("TopKeys[1] leaked secret or wrong PTTL: %+v", rep.TopKeys[1])
 	}
@@ -2146,5 +2147,363 @@ func BenchmarkAnalyze50k(b *testing.B) {
 	}
 	if sec := b.Elapsed().Seconds(); sec > 0 {
 		b.ReportMetric(float64(numKeys*b.N)/sec, "keys/s")
+	}
+}
+
+func makeIncompressibleBytes(n int) []byte {
+	out := make([]byte, n)
+	for i := range n {
+		out[i] = byte(33 + (i*17+3)%90)
+	}
+	return out
+}
+
+func makeLZFListpackWithClen(numElems uint16, bodyLen int) (compressed []byte, ulen uint64) {
+	raw := make([]byte, 6+bodyLen)
+	binary.LittleEndian.PutUint32(raw[0:4], uint32(len(raw)&0x7fffffff))
+	binary.LittleEndian.PutUint16(raw[4:6], numElems)
+	copy(raw[6:], makeIncompressibleBytes(bodyLen))
+	return compressLZFSimple(raw), uint64(len(raw))
+}
+
+func makeLZFIntsetWithClen(length uint32, bodyLen int) (compressed []byte, ulen uint64) {
+	raw := make([]byte, 8+bodyLen)
+	binary.LittleEndian.PutUint32(raw[0:4], 4)
+	binary.LittleEndian.PutUint32(raw[4:8], length)
+	copy(raw[8:], makeIncompressibleBytes(bodyLen))
+	return compressLZFSimple(raw), uint64(len(raw))
+}
+
+func TestLZFPackedCollectionsWithLargeCompressedHeaders(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// Short malformed LZF packed-string stream must fail cleanly without panicking.
+	if _, err := Analyze(bytes.NewReader([]byte("REDIS0010\x10\x00\xc300")), "short-lzf.rdb", Options{DB: -1, Now: now}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for malformed short LZF packed blob, got %v", err)
+	}
+
+	for _, bodyLen := range []int{24, 96} {
+		t.Run(fmt.Sprintf("body_%d", bodyLen), func(t *testing.T) {
+			b := newRDBBuilder("0012")
+			b.writeSelectDB(0)
+
+			// HashListpack (0x10)
+			hlpComp, hlpUlen := makeLZFListpackWithClen(14, bodyLen)
+			if len(hlpComp) <= 16 {
+				t.Fatalf("expected compressed len > 16, got %d", len(hlpComp))
+			}
+			b.writeByte(typeHashListpack)
+			b.writeString("lzf:hlp")
+			b.writeLZFString(hlpComp, hlpUlen)
+
+			// ZSetListpack (0x11)
+			zlpComp, zlpUlen := makeLZFListpackWithClen(10, bodyLen)
+			b.writeByte(typeZSetListpack)
+			b.writeString("lzf:zlp")
+			b.writeLZFString(zlpComp, zlpUlen)
+
+			// ZSet2 (0x05) with LZF-compressed member string
+			zMember := makeIncompressibleBytes(bodyLen + 8)
+			zMemberComp := compressLZFSimple(zMember)
+			b.writeByte(typeZSet2)
+			b.writeString("lzf:zset2")
+			b.writeLen(1)
+			b.writeLZFString(zMemberComp, uint64(len(zMember)))
+			var score [8]byte
+			binary.LittleEndian.PutUint64(score[:], math.Float64bits(4.2))
+			b.buf.Write(score[:])
+
+			// SetIntset (0x0b)
+			isComp, isUlen := makeLZFIntsetWithClen(19, bodyLen)
+			b.writeByte(typeSetIntset)
+			b.writeString("lzf:intset")
+			b.writeLZFString(isComp, isUlen)
+
+			// ListQuicklist2 (0x12) with LZF-compressed packed listpack node
+			qlComp, qlUlen := makeLZFListpackWithClen(11, bodyLen)
+			b.writeByte(typeListQuicklist2)
+			b.writeString("lzf:ql2")
+			b.writeLen(1)
+			b.writeLen(quicklistContainerPacked)
+			b.writeLZFString(qlComp, qlUlen)
+
+			b.writeEOFWithCRC()
+
+			rep, err := Analyze(bytes.NewReader(b.bytes()), "lzf-packed.rdb", Options{DB: -1, TopKeysN: 10, Now: now})
+			if err != nil {
+				t.Fatalf("Analyze failed for bodyLen=%d: %v", bodyLen, err)
+			}
+			if rep.TotalDBKeys != 5 {
+				t.Fatalf("TotalDBKeys = %d, want 5", rep.TotalDBKeys)
+			}
+			elems := make(map[string]int64, len(rep.TopKeys))
+			for _, tk := range rep.TopKeys {
+				elems[tk.Key] = tk.Elements
+			}
+			if elems["lzf:hlp"] != 7 || elems["lzf:zlp"] != 5 || elems["lzf:zset2"] != 1 || elems["lzf:intset"] != 19 || elems["lzf:ql2"] != 11 {
+				t.Fatalf("unexpected LZF element counts for bodyLen=%d: %+v", bodyLen, elems)
+			}
+		})
+	}
+
+	// ValkeyHash2 (0x16) with LZF-compressed field and value strings (clen > 16 and > 64).
+	for _, bodyLen := range []int{24, 96} {
+		bv := newValkeyRDBBuilder("080")
+		bv.writeAux("valkey-ver", "9.0.0")
+		bv.writeSelectDB(0)
+		bv.writeByte(typeHashMetadataPreGA)
+		bv.writeString("lzf:valkey_hash2")
+		bv.writeLen(1)
+		fRaw := makeIncompressibleBytes(bodyLen)
+		vRaw := makeIncompressibleBytes(bodyLen + 16)
+		bv.writeLZFString(compressLZFSimple(fRaw), uint64(len(fRaw)))
+		bv.writeLZFString(compressLZFSimple(vRaw), uint64(len(vRaw)))
+		var noTTL [8]byte
+		binary.LittleEndian.PutUint64(noTTL[:], math.MaxUint64)
+		bv.buf.Write(noTTL[:])
+		bv.writeEOFWithCRC()
+
+		rep, err := Analyze(bytes.NewReader(bv.bytes()), "valkey-lzf.rdb", Options{DB: -1, Now: now})
+		if err != nil {
+			t.Fatalf("Analyze ValkeyHash2 LZF bodyLen=%d failed: %v", bodyLen, err)
+		}
+		if rep.TotalDBKeys != 1 || rep.TypeCounts["hash"] != 1 {
+			t.Fatalf("unexpected ValkeyHash2 LZF report: %+v", rep)
+		}
+	}
+}
+
+func TestSlicingBy8CRC64MatchesBytewise(t *testing.T) {
+	bytewise := func(data []byte) uint64 {
+		var c jonesCRC64
+		for _, b := range data {
+			c.writeByte(b)
+		}
+		return c.Sum64()
+	}
+
+	buf := make([]byte, 260)
+	for i := range buf {
+		buf[i] = byte((i*31 + 17) & 0xff)
+	}
+	for n := 0; n <= 257; n++ {
+		sub := buf[:n]
+		got := jonesCRC64Sum(sub)
+		want := bytewise(sub)
+		if got != want {
+			t.Fatalf("len=%d: slicing-by-8=0x%016x != bytewise=0x%016x", n, got, want)
+		}
+	}
+	// Verify streaming chunked writes across odd chunk sizes match one-shot CRC64.
+	var streamed jonesCRC64
+	chunks := []int{1, 3, 7, 8, 9, 15, 16, 17, 33, 64, 87}
+	off := 0
+	for _, sz := range chunks {
+		if off+sz > len(buf) {
+			sz = len(buf) - off
+		}
+		_, _ = streamed.Write(buf[off : off+sz])
+		off += sz
+	}
+	_, _ = streamed.Write(buf[off:])
+	if streamed.Sum64() != bytewise(buf) {
+		t.Fatalf("streamed CRC64 0x%016x != bytewise 0x%016x", streamed.Sum64(), bytewise(buf))
+	}
+}
+
+func TestMemoryCalibrationValkeyHash2Quicklist2AndStreams(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+
+	// Valkey 9 Hash2: non-expiring fields avoid expiry overhead; expiring fields incur it.
+	bv := newValkeyRDBBuilder("080")
+	bv.writeAux("valkey-ver", "9.0.0")
+	bv.writeSelectDB(0)
+
+	const numFields = 50
+	writeValkeyHash := func(key string, expireAt uint64) {
+		bv.writeByte(typeHashMetadataPreGA)
+		bv.writeString(key)
+		bv.writeLen(numFields)
+		var expBuf [8]byte
+		binary.LittleEndian.PutUint64(expBuf[:], expireAt)
+		for i := range numFields {
+			bv.writeString(fmt.Sprintf("field_%04d", i))
+			bv.writeString(fmt.Sprintf("value_%04d", i))
+			bv.buf.Write(expBuf[:])
+		}
+	}
+	writeValkeyHash("vh:noexp", math.MaxUint64)
+	writeValkeyHash("vh:withexp", uint64(now.Add(10*time.Minute).UnixMilli()))
+	bv.writeEOFWithCRC()
+
+	repV, err := Analyze(bytes.NewReader(bv.bytes()), "valkey9-cal.rdb", Options{DB: -1, Now: now})
+	if err != nil {
+		t.Fatalf("Analyze Valkey 9 hash2 failed: %v", err)
+	}
+	vBytes := make(map[string]int64, len(repV.Prefixes))
+	for _, p := range repV.Prefixes {
+		vBytes[p.Pattern] = p.EstBytes
+	}
+	if vBytes["vh:noexp"] <= 0 || vBytes["vh:noexp"] >= vBytes["vh:withexp"] {
+		t.Fatalf("expected non-expiring Valkey hash2 (%dB) < expiring (%dB)", vBytes["vh:noexp"], vBytes["vh:withexp"])
+	}
+	// Non-expiring 50-field hash (10B field + 10B val) should be ~1.8-2.2 KiB, well under old ~4.4 KiB overestimate.
+	if vBytes["vh:noexp"] > 2500 {
+		t.Fatalf("non-expiring Valkey hash2 overestimated at %dB", vBytes["vh:noexp"])
+	}
+
+	// Redis 7.4 HashMetadata, single-node vs multi-node Quicklist2, and Stream 4096B slab floor.
+	br := newRDBBuilder("0012")
+	br.writeAux("redis-ver", "7.4.0")
+	br.writeSelectDB(0)
+
+	// HashMetadata: 10 fields with ttl=0 vs 10 fields with ttl=60000
+	writeRedisHashMeta := func(key string, ttl uint64) {
+		br.writeByte(typeHashMetadata)
+		br.writeString(key)
+		br.buf.Write(make([]byte, 8))
+		br.writeLen(10)
+		for i := range 10 {
+			br.writeLen(ttl)
+			br.writeString(fmt.Sprintf("f%d", i))
+			br.writeString(fmt.Sprintf("v%d", i))
+		}
+	}
+	writeRedisHashMeta("rhm:noexp", 0)
+	writeRedisHashMeta("rhm:exp", 60000)
+
+	// Single-node packed quicklist2 avoids +88B quicklist wrapper overhead.
+	br.writeByte(typeListQuicklist2)
+	br.writeString("ql2:single")
+	br.writeLen(1)
+	br.writeLen(quicklistContainerPacked)
+	br.writeString(makeListpackBlob(3, 58)) // total 64B
+
+	// Two-node packed quicklist2 includes quicklist + node headers.
+	br.writeByte(typeListQuicklist2)
+	br.writeString("ql2:multi")
+	br.writeLen(2)
+	br.writeLen(quicklistContainerPacked)
+	br.writeString(makeListpackBlob(3, 58)) // 64B
+	br.writeLen(quicklistContainerPacked)
+	br.writeString(makeListpackBlob(3, 58)) // 64B
+
+	// Stream with a small 150B serialized listpack gets the 4096B jemalloc slab floor.
+	br.writeByte(typeStreamListpacks3)
+	br.writeString("st:slab")
+	br.writeLen(1)
+	br.writeString("0123456789abcdef")
+	br.writeString(strings.Repeat("x", 150))
+	for range 8 {
+		br.writeLen(1)
+	}
+	br.writeLen(0)
+	br.writeEOFWithCRC()
+
+	repR, err := Analyze(bytes.NewReader(br.bytes()), "redis74-cal.rdb", Options{DB: -1, Now: now})
+	if err != nil {
+		t.Fatalf("Analyze Redis 7.4 calibration failed: %v", err)
+	}
+	rBytes := make(map[string]int64, len(repR.Prefixes))
+	for _, p := range repR.Prefixes {
+		rBytes[p.Pattern] = p.EstBytes
+	}
+	if diff := rBytes["rhm:exp"] - rBytes["rhm:noexp"]; diff != 10*(hashExEntryBytes-hashEntryBytes) {
+		t.Fatalf("expected 10-field Redis hash metadata expiry delta = %dB, got %dB", 10*(hashExEntryBytes-hashEntryBytes), diff)
+	}
+	wantSingleQL2 := jemallocSize(dictEntryBytes) + sdsSize(int64(len("ql2:single"))) + robjBytes + jemallocSize(64)
+	if rBytes["ql2:single"] != wantSingleQL2 {
+		t.Fatalf("single-node quicklist2 = %dB, want %dB (no +88B wrapper)", rBytes["ql2:single"], wantSingleQL2)
+	}
+	wantMultiQL2 := jemallocSize(dictEntryBytes) + sdsSize(int64(len("ql2:multi"))) + robjBytes + quicklistStructBytes + 2*(quicklistNodeBytes+jemallocSize(64))
+	if rBytes["ql2:multi"] != wantMultiQL2 {
+		t.Fatalf("multi-node quicklist2 = %dB, want %dB", rBytes["ql2:multi"], wantMultiQL2)
+	}
+	if rBytes["st:slab"] < 4096 {
+		t.Fatalf("stream with non-empty listpack = %dB, want >= 4096B slab floor", rBytes["st:slab"])
+	}
+}
+
+func TestAnalyzeGzipAndStdin(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	b := newRDBBuilder("0012")
+	b.writeAux("valkey-ver", "8.1.0")
+	b.writeSelectDB(0)
+	b.writeKVString("item:1", "small")
+	b.writeKVString("item:2", strings.Repeat("z", 512))
+	b.writeEOFWithCRC()
+	raw := b.bytes()
+
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	if _, err := gw.Write(raw); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	gzBytes := gzBuf.Bytes()
+
+	repRaw, err := Analyze(bytes.NewReader(raw), "dump.rdb", Options{DB: -1, Now: now})
+	if err != nil {
+		t.Fatalf("Analyze raw failed: %v", err)
+	}
+
+	// Stream gzip via Analyze
+	repGz, err := Analyze(bytes.NewReader(gzBytes), "dump.rdb.gz", Options{DB: -1, Now: now})
+	if err != nil {
+		t.Fatalf("Analyze gzip stream failed: %v", err)
+	}
+	if repGz.TotalDBKeys != repRaw.TotalDBKeys || repGz.EstTotalBytes != repRaw.EstTotalBytes {
+		t.Fatalf("gzip report mismatch: got total=%d bytes=%d, want total=%d bytes=%d",
+			repGz.TotalDBKeys, repGz.EstTotalBytes, repRaw.TotalDBKeys, repRaw.EstTotalBytes)
+	}
+
+	// Verify MinKeyBytes <= Avg <= MaxKeyBytes on item:<int>
+	if len(repRaw.Prefixes) != 1 {
+		t.Fatalf("expected 1 prefix, got %d", len(repRaw.Prefixes))
+	}
+	p := repRaw.Prefixes[0]
+	avg := p.EstBytes / p.EstKeys
+	if p.MinKeyBytes <= 0 || p.MinKeyBytes >= p.MaxKeyBytes || p.MinKeyBytes > avg || avg > p.MaxKeyBytes {
+		t.Fatalf("invalid MinKeyBytes/Avg/MaxKeyBytes: min=%d avg=%d max=%d", p.MinKeyBytes, avg, p.MaxKeyBytes)
+	}
+
+	// File .rdb.gz via AnalyzeFile
+	gzPath := filepath.Join(t.TempDir(), "dump.rdb.gz")
+	if err := os.WriteFile(gzPath, gzBytes, 0o600); err != nil {
+		t.Fatalf("write .rdb.gz: %v", err)
+	}
+	repFileGz, err := AnalyzeFile(gzPath, Options{DB: -1, Now: now})
+	if err != nil || repFileGz.TotalDBKeys != 2 || repFileGz.Target != gzPath {
+		t.Fatalf("AnalyzeFile .rdb.gz failed: rep=%+v err=%v", repFileGz, err)
+	}
+
+	// Corrupt gzip payload returns BadRequest.
+	if _, err := Analyze(bytes.NewReader([]byte{0x1f, 0x8b, 0xff, 0xff}), "bad.rdb.gz", Options{DB: -1}); exitcode.CodeOf(err) != exitcode.BadRequest {
+		t.Fatalf("expected BadRequest for corrupt gzip stream, got %v", err)
+	}
+
+	// Stdin "-" reads gzipped RDB stream and sets Target="stdin".
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = pr
+	t.Cleanup(func() {
+		os.Stdin = origStdin
+		_ = pr.Close()
+	})
+	go func() {
+		_, _ = pw.Write(gzBytes)
+		_ = pw.Close()
+	}()
+	repStdin, err := AnalyzeFile("-", Options{DB: -1, Now: now})
+	if err != nil {
+		t.Fatalf("AnalyzeFile stdin failed: %v", err)
+	}
+	if repStdin.Target != "stdin" || repStdin.TotalDBKeys != 2 || repStdin.EstTotalBytes != repRaw.EstTotalBytes {
+		t.Fatalf("unexpected stdin report: %+v", repStdin)
 	}
 }

@@ -317,13 +317,17 @@ func buildPrefixInspectorLines(p model.PrefixStat, rep *model.PrefixReport, st u
 		avgBytes = p.SampledBytes / p.SampledKeys
 	}
 	minBytes := int64(0)
-	if p.SampledKeys > 0 {
-		// Lower bound estimate when per-key min is not separately tracked.
-		minBytes = min(avgBytes, p.MaxKeyBytes)
+	if p.MinKeyBytes > 0 {
+		minBytes = p.MinKeyBytes
+	} else if p.SampledKeys > 0 {
+		minBytes = avgBytes
 	}
 
 	noTTLTone := st.Value
-	if p.NoTTLPct >= 95 {
+	switch render.NoTTLSeverity(p.NoTTLPct, p.EstBytes, p.MemorySharePct) {
+	case 2:
+		noTTLTone = st.Fail
+	case 1:
 		noTTLTone = st.Warn
 	}
 

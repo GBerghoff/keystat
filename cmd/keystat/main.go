@@ -105,6 +105,10 @@ func isEndpointURLArg(s string) bool {
 		strings.HasPrefix(lower, "unix://")
 }
 
+func isTargetURLArg(s string) bool {
+	return isEndpointURLArg(s)
+}
+
 // normalizePositionalURLArgs rewrites a positional endpoint URL argument into `--url <url>`
 // for the root TUI command (`keystat valkey://host:6379`) and zero-arg target subcommands
 // (`doctor`, `stat`, `nodes`, `slowlog`, `clients`) when `-u`/`--url` was not already passed.

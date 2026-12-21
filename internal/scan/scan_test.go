@@ -1108,3 +1108,163 @@ func TestOutlierSkewWarningAndMultiShardStratifiedScaling(t *testing.T) {
 		}
 	})
 }
+
+func TestOutlierSafeExtrapolationAndMinKeyBytes(t *testing.T) {
+	const (
+		tenMiB     int64 = 10 << 20
+		sixteenMiB int64 = 16 << 20
+	)
+
+	c, err := client.New(&config.ResolvedTarget{Addr: "127.0.0.1:6379", DisplayURL: "valkey://cluster"})
+	if err != nil {
+		t.Fatalf("client.New: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+
+	t.Run("same-prefix 10 MiB outlier among 400 small keys stays bounded and tracks MinKeyBytes", func(t *testing.T) {
+		sr := &shardResult{
+			target:          client.ScanTarget{Addr: "10.0.0.1:6379", EstDBKeys: 401},
+			usedMemory:      sixteenMiB,
+			typeCounts:      map[string]int{},
+			topKeys:         model.NewBigKeyHeap(15, defaultTopKeys, maxTopKeys),
+			prefixes:        map[string]*shardPrefixAccum{},
+			completedCursor: false,
+		}
+		// 10% sample (40 keys): 1x 10 MiB outlier + 39x 200 B keys under the same prefix.
+		sr.recordSample(keySample{rawKey: "item:0", keyType: "string", pttlMs: -1, memBytes: tenMiB})
+		for i := 1; i <= 39; i++ {
+			sr.recordSample(keySample{rawKey: fmt.Sprintf("item:%d", i), keyType: "string", pttlMs: -1, memBytes: 200})
+		}
+
+		rep := mergeShardResults([]*shardResult{sr}, c, normalizeOptions(Options{SampleSize: 40}), false, time.Millisecond)
+		if rep.EstTotalBytes > sixteenMiB {
+			t.Fatalf("EstTotalBytes=%d exceeded physical UsedMemory=%d", rep.EstTotalBytes, sixteenMiB)
+		}
+		// True total is 10 MiB + 400*200B = 10,565,760 B; outlier-safe estimate should be very close (~10.08 MiB).
+		if rep.EstTotalBytes < tenMiB || rep.EstTotalBytes > tenMiB+512*1024 {
+			t.Fatalf("EstTotalBytes=%d out of expected range [%d, %d]", rep.EstTotalBytes, tenMiB, tenMiB+512*1024)
+		}
+		if len(rep.Prefixes) != 1 {
+			t.Fatalf("expected 1 prefix, got %d", len(rep.Prefixes))
+		}
+		p := rep.Prefixes[0]
+		if p.MinKeyBytes != 200 || p.MaxKeyBytes != tenMiB {
+			t.Fatalf("MinKeyBytes=%d MaxKeyBytes=%d, want 200 and %d", p.MinKeyBytes, p.MaxKeyBytes, tenMiB)
+		}
+		if len(rep.Warnings) == 0 || !strings.Contains(rep.Warnings[0], "large outlier key sampled") {
+			t.Fatalf("expected outlier skew warning, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("single-sample 10 MiB mega-key in own prefix capped by shard UsedMemory end-to-end", func(t *testing.T) {
+		sampleKeys := make([]string, 0, 41)
+		sampleKeys = append(sampleKeys, "mega:blob")
+		for i := 1; i <= 40; i++ {
+			sampleKeys = append(sampleKeys, fmt.Sprintf("small:%d", i))
+		}
+		srv := startMockServer(t, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk(fmt.Sprintf("valkey_version:8.1.0\r\nredis_mode:standalone\r\nrole:master\r\nused_memory:%d\r\ndb0:keys=401,expires=0,avg_ttl=0\r\n", sixteenMiB))
+			case "SCAN":
+				return arr(bulk("1"), strArr(sampleKeys...))
+			case "TYPE":
+				return "+string\r\n"
+			case "PTTL":
+				return ":-1\r\n"
+			case "MEMORY":
+				if args[2] == "mega:blob" {
+					return fmt.Sprintf(":%d\r\n", tenMiB)
+				}
+				return ":200\r\n"
+			case "OBJECT":
+				return ":5\r\n"
+			default:
+				return "+OK\r\n"
+			}
+		})
+		liveClient, err := client.New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("client.New: %v", err)
+		}
+		defer func() { _ = liveClient.Close() }()
+
+		rep, err := Run(context.Background(), liveClient, Options{SampleSize: 41})
+		if err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if rep.EstTotalBytes > sixteenMiB {
+			t.Fatalf("EstTotalBytes=%d exceeded shard UsedMemory=%d", rep.EstTotalBytes, sixteenMiB)
+		}
+		if rep.EstTotalBytes < tenMiB || rep.EstTotalBytes > tenMiB+256*1024 {
+			t.Fatalf("expected EstTotalBytes near 10.08 MiB, got %d", rep.EstTotalBytes)
+		}
+		if len(rep.Warnings) == 0 || !strings.Contains(rep.Warnings[0], "large outlier key sampled") {
+			t.Fatalf("expected outlier skew warning, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("five distinct outliers trigger warning and respect shard UsedMemory cap", func(t *testing.T) {
+		sr := &shardResult{
+			target:          client.ScanTarget{Addr: "10.0.0.1:6379", EstDBKeys: 450},
+			usedMemory:      sixteenMiB,
+			typeCounts:      map[string]int{},
+			topKeys:         model.NewBigKeyHeap(15, defaultTopKeys, maxTopKeys),
+			prefixes:        map[string]*shardPrefixAccum{},
+			completedCursor: false,
+		}
+		for i := range 5 {
+			sr.recordSample(keySample{rawKey: fmt.Sprintf("giant%d:blob", i), keyType: "string", pttlMs: -1, memBytes: 1 << 20})
+		}
+		for i := range 40 {
+			sr.recordSample(keySample{rawKey: fmt.Sprintf("tiny:%d", i), keyType: "string", pttlMs: -1, memBytes: 200})
+		}
+
+		rep := mergeShardResults([]*shardResult{sr}, c, normalizeOptions(Options{SampleSize: 45}), false, time.Millisecond)
+		if rep.EstTotalBytes > sixteenMiB {
+			t.Fatalf("EstTotalBytes=%d exceeded UsedMemory=%d", rep.EstTotalBytes, sixteenMiB)
+		}
+		if len(rep.Warnings) == 0 || !strings.Contains(rep.Warnings[0], "large outlier key sampled") {
+			t.Fatalf("expected outlier skew warning for >= 4 outliers, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("exact shard large key does not trigger false cross-shard outlier warning", func(t *testing.T) {
+		s0 := &shardResult{
+			target:          client.ScanTarget{Addr: "10.0.0.1:6379", EstDBKeys: 2},
+			typeCounts:      map[string]int{},
+			topKeys:         model.NewBigKeyHeap(15, defaultTopKeys, maxTopKeys),
+			prefixes:        map[string]*shardPrefixAccum{},
+			completedCursor: true,
+		}
+		s0.recordSample(keySample{rawKey: "exact:big", keyType: "string", pttlMs: -1, memBytes: 512 * 1024})
+		s0.recordSample(keySample{rawKey: "shared:1", keyType: "string", pttlMs: -1, memBytes: 300})
+
+		s1 := &shardResult{
+			target:          client.ScanTarget{Addr: "10.0.0.2:6379", EstDBKeys: 500},
+			typeCounts:      map[string]int{},
+			topKeys:         model.NewBigKeyHeap(15, defaultTopKeys, maxTopKeys),
+			prefixes:        map[string]*shardPrefixAccum{},
+			completedCursor: false,
+		}
+		for i := range 10 {
+			s1.recordSample(keySample{rawKey: fmt.Sprintf("shared:%d", i+10), keyType: "string", pttlMs: -1, memBytes: int64(100 + i*10)})
+		}
+
+		rep := mergeShardResults([]*shardResult{s0, s1}, c, normalizeOptions(Options{SampleSize: 12}), false, time.Millisecond)
+		for _, w := range rep.Warnings {
+			if strings.Contains(w, "large outlier key sampled") {
+				t.Fatalf("unexpected cross-shard outlier warning: %v", rep.Warnings)
+			}
+		}
+		for _, p := range rep.Prefixes {
+			if p.Pattern == "shared:<int>" {
+				if p.MinKeyBytes != 100 || p.MaxKeyBytes != 300 {
+					t.Fatalf("multi-shard MinKeyBytes=%d MaxKeyBytes=%d, want 100 and 300", p.MinKeyBytes, p.MaxKeyBytes)
+				}
+			}
+		}
+	})
+}

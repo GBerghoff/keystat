@@ -74,26 +74,33 @@ const (
 const (
 	dictEntryBytes         = 24
 	dictEntryExpireBytes   = 32
+	valkeyEntryBytes       = 16 // Valkey 8/9 Swiss-table slot + kvobj embedded key overhead
+	valkeyEntryExpireBytes = 24
 	robjBytes              = 16
 	embstrMaxLen           = 44
 	embstrHeaderBytes      = 19 // robj (16B) + sdshdr8 (3B)
 	dictStructBytes        = 64
+	valkeyTableStructBytes = 48 // Valkey 8/9 Swiss-table hashtable header
 	listStructBytes        = 48
 	listNodeBytes          = 32
 	setEntryBytes          = 32
+	valkeySetEntryBytes    = 16
 	hashEntryBytes         = 40
 	hashExEntryBytes       = 56
+	valkeyHashEntryBytes   = 12 // Valkey 8/9 Swiss-table bucket slot amortized at ~75% load
+	valkeyHashExEntryBytes = 24 // Valkey 9 Swiss-table slot + per-field expiry metadata
 	zsetStructBytes        = 96
 	zsetNodeBytes          = 96
 	hashExBlobHeaderBytes  = 24
 	quicklistStructBytes   = 48
 	quicklistNodeBytes     = 40
-	streamStructBytes      = 256 // stream struct + top-level rax radix tree
-	streamRadixNodeBytes   = 128 // per-listpack rax node + key overhead
-	streamCGroupBytes      = 320 // streamCG struct + pel & consumers rax headers
-	streamPELEntryBytes    = 112 // streamNACK + rax entry
-	streamConsumerBytes    = 192 // streamConsumer struct + consumer pel rax header
-	streamConsumerPELBytes = 48  // consumer PEL rax entry
+	streamStructBytes      = 256  // stream struct + top-level rax radix tree
+	streamRadixNodeBytes   = 128  // per-listpack rax node + key overhead
+	streamNodeMinBytes     = 4096 // default stream-node-max-bytes jemalloc page slab floor
+	streamCGroupBytes      = 320  // streamCG struct + pel & consumers rax headers
+	streamPELEntryBytes    = 112  // streamNACK + rax entry
+	streamConsumerBytes    = 192  // streamConsumer struct + consumer pel rax header
+	streamConsumerPELBytes = 48   // consumer PEL rax entry
 	moduleStructBytes      = 64
 )
 
@@ -135,7 +142,14 @@ func sdsSize(n int64) int64 {
 }
 
 // keyMemoryBytes estimates total 64-bit jemalloc in-memory bytes for a key entry and its value object.
-func keyMemoryBytes(keyLen int, hasExpire bool, valueObjBytes int64) int64 {
+func keyMemoryBytes(keyLen int, hasExpire, isValkey bool, valueObjBytes int64) int64 {
+	if isValkey {
+		entry := int64(valkeyEntryBytes)
+		if hasExpire {
+			entry = valkeyEntryExpireBytes
+		}
+		return entry + sdsSize(int64(keyLen)) + valueObjBytes
+	}
 	entry := int64(dictEntryBytes)
 	if hasExpire {
 		entry = dictEntryExpireBytes
@@ -279,13 +293,19 @@ func (sr *streamReader) skipSetValue() (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	mem := int64(robjBytes + dictStructBytes)
+	structBytes := int64(dictStructBytes)
+	entryBytes := int64(setEntryBytes)
+	if sr.isValkey {
+		structBytes = valkeyTableStructBytes
+		entryBytes = valkeySetEntryBytes
+	}
+	mem := robjBytes + structBytes
 	for range count {
 		elemLen, _, err := sr.skipString("set member")
 		if err != nil {
 			return 0, 0, err
 		}
-		mem += setEntryBytes + sdsSize(elemLen)
+		mem += entryBytes + sdsSize(elemLen)
 	}
 	return mem, clampInt64(count), nil
 }
@@ -332,7 +352,11 @@ func (sr *streamReader) skipHashValue() (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	mem := int64(robjBytes + dictStructBytes)
+	structBytes := int64(dictStructBytes)
+	if sr.isValkey {
+		structBytes = valkeyTableStructBytes
+	}
+	mem := robjBytes + structBytes
 	for range count {
 		fieldLen, _, err := sr.skipString("hash field")
 		if err != nil {
@@ -342,7 +366,11 @@ func (sr *streamReader) skipHashValue() (int64, int64, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		mem += hashEntryBytes + sdsSize(fieldLen) + sdsSize(valLen)
+		if sr.isValkey {
+			mem += valkeyHashEntryBytes + jemallocSize(fieldLen+valLen+4)
+		} else {
+			mem += hashEntryBytes + sdsSize(fieldLen) + sdsSize(valLen)
+		}
 	}
 	return mem, clampInt64(count), nil
 }
@@ -401,6 +429,11 @@ func (sr *streamReader) skipQuicklist2Value() (int64, int64, error) {
 		}
 		if err != nil {
 			return 0, 0, err
+		}
+		// Single packed listpack lists live inline as OBJ_ENCODING_LISTPACK without
+		// multi-node quicklist / quicklistNode wrapper headers.
+		if count == 1 && container == quicklistContainerPacked {
+			return robjBytes + jemallocSize(nodeLen), nodeElems, nil
 		}
 		mem += quicklistNodeBytes + jemallocSize(nodeLen)
 		elems += nodeElems
@@ -486,7 +519,11 @@ func (sr *streamReader) skipStreamListpacks(version int) (int64, int64, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		mem += streamRadixNodeBytes + jemallocSize(idLen) + jemallocSize(lpLen)
+		nodeAlloc := jemallocSize(lpLen)
+		if lpLen > 0 && nodeAlloc < streamNodeMinBytes {
+			nodeAlloc = streamNodeMinBytes
+		}
+		mem += streamRadixNodeBytes + jemallocSize(idLen) + nodeAlloc
 	}
 	streamLen, err := sr.skipStreamMeta(version)
 	if err != nil {
@@ -618,7 +655,8 @@ func (sr *streamReader) skipHashMetadata(hasMinExpire bool) (int64, int64, error
 	}
 	mem := int64(robjBytes + dictStructBytes)
 	for range count {
-		if _, err := sr.readPlainLength("hash field ttl"); err != nil {
+		ttl, err := sr.readPlainLength("hash field ttl")
+		if err != nil {
 			return 0, 0, err
 		}
 		fieldLen, _, err := sr.skipString("hash metadata field")
@@ -629,7 +667,11 @@ func (sr *streamReader) skipHashMetadata(hasMinExpire bool) (int64, int64, error
 		if err != nil {
 			return 0, 0, err
 		}
-		mem += hashExEntryBytes + sdsSize(fieldLen) + sdsSize(valLen)
+		entryOverhead := int64(hashEntryBytes)
+		if ttl > 0 {
+			entryOverhead = hashExEntryBytes
+		}
+		mem += entryOverhead + sdsSize(fieldLen) + sdsSize(valLen)
 	}
 	return mem, clampInt64(count), nil
 }
@@ -641,7 +683,7 @@ func (sr *streamReader) skipValkeyHash2() (int64, int64, error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	mem := int64(robjBytes + dictStructBytes)
+	mem := int64(robjBytes + valkeyTableStructBytes)
 	for range count {
 		fieldLen, _, err := sr.skipString("valkey hash2 field")
 		if err != nil {
@@ -651,10 +693,15 @@ func (sr *streamReader) skipValkeyHash2() (int64, int64, error) {
 		if err != nil {
 			return 0, 0, err
 		}
-		if _, err := sr.readUint64LE("valkey hash2 field expire"); err != nil {
+		expireAt, err := sr.readUint64LE("valkey hash2 field expire")
+		if err != nil {
 			return 0, 0, err
 		}
-		mem += hashExEntryBytes + sdsSize(fieldLen) + sdsSize(valLen)
+		if expireAt != 0 && expireAt != math.MaxUint64 {
+			mem += valkeyHashExEntryBytes + jemallocSize(fieldLen+valLen+12)
+		} else {
+			mem += valkeyHashEntryBytes + jemallocSize(fieldLen+valLen+4)
+		}
 	}
 	return mem, clampInt64(count), nil
 }

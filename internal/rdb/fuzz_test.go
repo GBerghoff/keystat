@@ -66,8 +66,52 @@ func FuzzAnalyze(f *testing.F) {
 	s3.writeEOF()
 	f.Add(s3.bytes())
 
-	// Seed 4: Malformed input
+	// Seed 4: VALKEY080 with ValkeyHash2 and SLOT_IMPORT
+	s4 := newValkeyRDBBuilder("080")
+	s4.writeAux("valkey-ver", "9.0.0")
+	s4.writeSlotImport("job-1", [][2]uint64{{0, 127}})
+	s4.writeSelectDB(0)
+	s4.writeByte(typeHashMetadataPreGA)
+	s4.writeString("vh:1")
+	s4.writeLen(2)
+	s4.writeString("f1")
+	s4.writeString("v1")
+	var noTTL [8]byte
+	binary.LittleEndian.PutUint64(noTTL[:], math.MaxUint64)
+	s4.buf.Write(noTTL[:])
+	s4.writeString("f2")
+	s4.writeString("v2")
+	var expMs [8]byte
+	binary.LittleEndian.PutUint64(expMs[:], uint64(fixedNow.Add(60*time.Second).UnixMilli()))
+	s4.buf.Write(expMs[:])
+	s4.writeEOFWithCRC()
+	f.Add(s4.bytes())
+
+	// Seed 5: LZF-compressed packed blobs with clen > 16 and clen > 64
+	s5 := newRDBBuilder("0012")
+	s5.writeSelectDB(0)
+	var lpPayload bytes.Buffer
+	var lpHdr [6]byte
+	binary.LittleEndian.PutUint32(lpHdr[0:4], 86)
+	binary.LittleEndian.PutUint16(lpHdr[4:6], 8)
+	lpPayload.Write(lpHdr[:])
+	for i := range 80 {
+		lpPayload.WriteByte(byte('A' + (i*7)%26))
+	}
+	lzfLP := compressLZFSimple(lpPayload.Bytes())
+	lpUncompressedLen := uint64(len(lpPayload.Bytes()))
+	s5.writeByte(typeHashListpack)
+	s5.writeString("hlp:lzf")
+	s5.writeLZFString(lzfLP, lpUncompressedLen)
+	s5.writeByte(typeSetIntset)
+	s5.writeString("is:lzf")
+	s5.writeLZFString(lzfLP, lpUncompressedLen)
+	s5.writeEOFWithCRC()
+	f.Add(s5.bytes())
+
+	// Seed 6: Malformed inputs including short LZF packed-string boundary case
 	f.Add([]byte("REDIS0012\xfe\x00\x00\x80\x00\x00\x00\x05abc"))
+	f.Add([]byte("REDIS0010\x10\x00\xc300"))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		rep, err := Analyze(bytes.NewReader(data), "fuzz.rdb", Options{

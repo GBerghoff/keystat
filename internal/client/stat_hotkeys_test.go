@@ -788,3 +788,124 @@ func TestHotKeysQuotasMixedShardsAndSparsePatternWarnings(t *testing.T) {
 		}
 	})
 }
+
+func TestHotKeysAdaptiveLFUThresholdColdWarningAndFallback(t *testing.T) {
+	t.Run("adaptive_threshold_counts_moderately_hot_keys_above_low_baseline", func(t *testing.T) {
+		freqs := map[string]int64{
+			"hot:item:1":  45,
+			"hot:item:2":  30,
+			"cold:item:1": 5,
+			"cold:item:2": 5,
+			"cold:item:3": 5,
+			"cold:item:4": 5,
+			"cold:item:5": 5,
+		}
+		srv := startMockServer(t, nil, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("valkey_version:8.1.0\r\nrole:master\r\nmaxmemory_policy:allkeys-lfu\r\ndb0:keys=7,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				return arr(bulk("0"), strArr("hot:item:1", "hot:item:2", "cold:item:1", "cold:item:2", "cold:item:3", "cold:item:4", "cold:item:5"))
+			case "TYPE":
+				return "+string\r\n"
+			case "PTTL":
+				return ":-1\r\n"
+			case "MEMORY":
+				return ":128\r\n"
+			case "OBJECT":
+				return fmt.Sprintf(":%d\r\n", freqs[args[2]])
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := c.ProfileHotKeys(context.Background(), HotKeysOptions{SampleSize: 50, TopN: 10})
+		if err != nil {
+			t.Fatalf("ProfileHotKeys adaptive LFU: %v", err)
+		}
+		if len(rep.Prefixes) < 2 || rep.Prefixes[0].Pattern != "hot:item:<int>" || rep.Prefixes[0].HotCount != 2 {
+			t.Fatalf("expected adaptive threshold to count freq 45 and 30 in HotCount=2, got %+v", rep.Prefixes)
+		}
+	})
+
+	t.Run("warns_when_all_lfu_frequencies_are_at_baseline_5", func(t *testing.T) {
+		srv := startMockServer(t, nil, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("valkey_version:8.1.0\r\nrole:master\r\nmaxmemory_policy:allkeys-lfu\r\ndb0:keys=2,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				return arr(bulk("0"), strArr("k:1", "k:2"))
+			case "TYPE":
+				return "+string\r\n"
+			case "PTTL":
+				return ":-1\r\n"
+			case "MEMORY":
+				return ":64\r\n"
+			case "OBJECT":
+				return ":5\r\n"
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := c.ProfileHotKeys(context.Background(), HotKeysOptions{SampleSize: 20, TopN: 5})
+		if err != nil {
+			t.Fatalf("ProfileHotKeys cold LFU: %v", err)
+		}
+		foundWarmupWarn := false
+		for _, w := range rep.Warnings {
+			if strings.Contains(w, "LFU frequency <= 5") {
+				foundWarmupWarn = true
+			}
+		}
+		if !foundWarmupWarn {
+			t.Fatalf("expected warmup warning for maxFreq <= 5, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("noperm_object_freq_without_lfu_keyword_falls_back_to_idletime", func(t *testing.T) {
+		var sawIdle atomic.Bool
+		srv := startMockServer(t, nil, func(args []string) string {
+			switch strings.ToUpper(args[0]) {
+			case "PING":
+				return "+PONG\r\n"
+			case "INFO":
+				return bulk("valkey_version:8.1.0\r\nrole:master\r\nmaxmemory_policy:allkeys-lfu\r\ndb0:keys=2,expires=0,avg_ttl=0\r\n")
+			case "SCAN":
+				return arr(bulk("0"), strArr("a:1", "a:2"))
+			case "TYPE":
+				return "+string\r\n"
+			case "PTTL":
+				return ":-1\r\n"
+			case "MEMORY":
+				return ":64\r\n"
+			case "OBJECT":
+				if strings.EqualFold(args[1], "FREQ") {
+					return "-NOPERM this user has no permissions to run the 'object|freq' command\r\n"
+				}
+				sawIdle.Store(true)
+				return ":8\r\n"
+			default:
+				return "+OK\r\n"
+			}
+		})
+		c, _ := New(&config.ResolvedTarget{Addr: srv.addr(), Timeout: 2 * time.Second})
+		defer func() { _ = c.Close() }()
+
+		rep, err := c.ProfileHotKeys(context.Background(), HotKeysOptions{SampleSize: 20, TopN: 5})
+		if err != nil {
+			t.Fatalf("ProfileHotKeys NOPERM fallback: %v", err)
+		}
+		if !sawIdle.Load() || rep.RankingMode != "idletime" {
+			t.Fatalf("expected fallback to OBJECT IDLETIME on NOPERM, got sawIdle=%v mode=%q", sawIdle.Load(), rep.RankingMode)
+		}
+	})
+}

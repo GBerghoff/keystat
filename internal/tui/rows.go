@@ -14,8 +14,8 @@ import (
 	"github.com/GBerghoff/keystat/internal/render"
 )
 
-// viewCache memoizes filtered/sorted prefix lists and O(1) key-index maps so
-// navigating 50,000+ prefixes renders in <1ms per keypress.
+// viewCache memoizes filtered/sorted prefix and client lists and O(1) key-index maps so
+// navigating 50,000+ prefixes or 10,000+ clients renders in <1ms per keypress.
 type viewCache struct {
 	prefixFirstPtr *model.PrefixStat
 	prefixSrcLen   int
@@ -24,6 +24,14 @@ type viewCache struct {
 	prefixSortDesc bool
 	prefixes       []model.PrefixStat
 	prefixIndex    map[string]int
+
+	clientFirstPtr *client.ClientConn
+	clientSrcLen   int
+	clientFilter   string
+	clientSortCol  int
+	clientSortDesc bool
+	clients        []client.ClientConn
+	clientIndex    map[string]int
 }
 
 func (m Model) getFilteredPrefixes() ([]model.PrefixStat, map[string]int) {
@@ -345,45 +353,86 @@ func (m Model) filteredSlowlog() []client.SlowlogEntry {
 	return out
 }
 
-func (m Model) filteredClients() []client.ClientConn {
+func (m Model) getFilteredClients() ([]client.ClientConn, map[string]int) {
 	if len(m.clients) == 0 {
-		return nil
+		return nil, nil
 	}
-	cf := compileFilter(m.filters[ViewClients])
-	out := make([]client.ClientConn, 0, len(m.clients))
-	for _, c := range m.clients {
-		if cf.matches(c.ID, c.Addr, c.Name, c.User, c.Cmd, c.Flags, c.Node) {
-			out = append(out, c)
+	src := m.clients
+	filter := m.filters[ViewClients]
+	ts := m.tableStates[ViewClients]
+	firstPtr := &src[0]
+
+	if m.cache != nil &&
+		m.cache.clientFirstPtr == firstPtr &&
+		m.cache.clientSrcLen == len(src) &&
+		m.cache.clientFilter == filter &&
+		m.cache.clientSortCol == ts.SortCol &&
+		m.cache.clientSortDesc == ts.SortDesc {
+		return m.cache.clients, m.cache.clientIndex
+	}
+
+	cf := compileFilter(filter)
+	out := make([]client.ClientConn, 0, len(src))
+	if cf.empty {
+		out = append(out, src...)
+	} else {
+		for _, c := range src {
+			if cf.matches(c.ID, c.Addr, c.Name, c.User, c.Cmd, c.Flags, c.Node) {
+				out = append(out, c)
+			}
 		}
 	}
-	ts := m.tableStates[ViewClients]
-	if ts.SortCol >= 0 {
-		slices.SortFunc(out, func(a, b client.ClientConn) int {
-			var c int
-			switch ts.SortCol {
-			case 1:
-				c = cmp.Compare(a.Addr, b.Addr)
-			case 6:
-				c = cmp.Compare(a.IdleSec, b.IdleSec)
-			case 7:
-				c = cmp.Compare(a.AgeSec, b.AgeSec)
-			case 8:
-				c = cmp.Compare(a.QBufBytes, b.QBufBytes)
-			case 9:
-				c = cmp.Compare(a.OMemBytes, b.OMemBytes)
-			default:
-				c = cmp.Compare(a.OMemBytes, b.OMemBytes)
-			}
-			if c == 0 {
-				c = cmp.Compare(a.Addr, b.Addr)
-			}
-			if ts.SortDesc {
-				return -c
-			}
-			return c
-		})
+	sortClients(out, ts.SortCol, ts.SortDesc)
+	idxMap := make(map[string]int, len(out))
+	for i := range out {
+		idxMap[clientEntityKey(out[i])] = i
 	}
-	return out
+
+	if m.cache != nil {
+		m.cache.clientFirstPtr = firstPtr
+		m.cache.clientSrcLen = len(src)
+		m.cache.clientFilter = filter
+		m.cache.clientSortCol = ts.SortCol
+		m.cache.clientSortDesc = ts.SortDesc
+		m.cache.clients = out
+		m.cache.clientIndex = idxMap
+	}
+	return out, idxMap
+}
+
+func (m Model) filteredClients() []client.ClientConn {
+	rows, _ := m.getFilteredClients()
+	return rows
+}
+
+func sortClients(rows []client.ClientConn, sortCol int, desc bool) {
+	if len(rows) <= 1 || sortCol < 0 {
+		return
+	}
+	slices.SortFunc(rows, func(a, b client.ClientConn) int {
+		var c int
+		switch sortCol {
+		case 1:
+			c = cmp.Compare(a.Addr, b.Addr)
+		case 6:
+			c = cmp.Compare(a.IdleSec, b.IdleSec)
+		case 7:
+			c = cmp.Compare(a.AgeSec, b.AgeSec)
+		case 8:
+			c = cmp.Compare(a.QBufBytes, b.QBufBytes)
+		case 9:
+			c = cmp.Compare(a.OMemBytes, b.OMemBytes)
+		default:
+			c = cmp.Compare(a.OMemBytes, b.OMemBytes)
+		}
+		if c == 0 {
+			c = cmp.Compare(a.Addr, b.Addr)
+		}
+		if desc {
+			return -c
+		}
+		return c
+	})
 }
 
 func findingEntityKey(f doctor.Finding) string {

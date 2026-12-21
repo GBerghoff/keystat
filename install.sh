@@ -20,14 +20,14 @@ BINARY="keystat"
 EXPLICIT_INSTALL_DIR="${KEYSTAT_INSTALL_DIR:-${INSTALL_DIR:-}}"
 INSTALL_DIR="${EXPLICIT_INSTALL_DIR:-/usr/local/bin}"
 case "$INSTALL_DIR" in
-    "~/"*|"~")
+    \~/*|\~)
         if [ -z "${HOME:-}" ]; then
             echo "Cannot expand '~' in INSTALL_DIR (${INSTALL_DIR}): HOME is not set." >&2
             exit 1
         fi
         case "$INSTALL_DIR" in
-            "~/"*) INSTALL_DIR="${HOME%/}/${INSTALL_DIR#\~/}" ;;
-            "~")   INSTALL_DIR="${HOME}" ;;
+            \~/*) INSTALL_DIR="${HOME%/}/${INSTALL_DIR#\~/}" ;;
+            \~)   INSTALL_DIR="${HOME}" ;;
         esac
         ;;
 esac

@@ -38,6 +38,22 @@ func TestWriteCommand(t *testing.T) {
 	}
 }
 
+func TestWriteCommandBufferedZeroAllocs(t *testing.T) {
+	var sink bytes.Buffer
+	sink.Grow(4096)
+	w := bufio.NewWriterSize(&sink, 4096)
+	allocs := testing.AllocsPerRun(200, func() {
+		sink.Reset()
+		w.Reset(&sink)
+		if err := WriteCommandBuffered(w, "GET", "user:42", "payload"); err != nil {
+			t.Fatalf("WriteCommandBuffered error: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("WriteCommandBuffered allocated %.2f allocs/op, want 0", allocs)
+	}
+}
+
 func TestReadValueRESP2Scalars(t *testing.T) {
 	t.Run("simple string", func(t *testing.T) {
 		v := readFrom(t, "+PONG\r\n")

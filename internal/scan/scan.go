@@ -23,21 +23,24 @@ const (
 	// MaxFullScanKeys caps the maximum number of keys profiled during a full scan.
 	MaxFullScanKeys int64 = 5_000_000
 
-	defaultSampleSize      = 5000
-	defaultBatchSize       = 64
-	minBatchSize           = 16
-	maxBatchSize           = 256
-	defaultTopN            = 50
-	defaultTopKeys         = 15
-	maxTopKeys             = 100
-	maxShardWorkers        = 4
-	minFloorPerShard       = 50
-	expiringSoonWindowMs   = 300 * 1000
-	minBaselineRTT         = 2 * time.Millisecond
-	maxPacingSleep         = 25 * time.Millisecond
-	baseKeyOverheadBytes   = 64
-	maxEmptyScanIterations = 1000
-	outlierMinBytes        = 64 * 1024
+	defaultSampleSize       = 5000
+	defaultBatchSize        = 64
+	minBatchSize            = 16
+	maxBatchSize            = 256
+	defaultTopN             = 50
+	defaultTopKeys          = 15
+	maxTopKeys              = 100
+	maxShardWorkers         = 4
+	minFloorPerShard        = 50
+	expiringSoonWindowMs    = 300 * 1000
+	minBaselineRTT          = 2 * time.Millisecond
+	maxPacingSleep          = 25 * time.Millisecond
+	baseKeyOverheadBytes    = 64
+	maxEmptyScanIterations  = 1000
+	outlierMinBytes         = 64 * 1024
+	singleSampleMegaKeyMin  = 256 * 1024
+	sampledScaleMin         = 1.05
+	outlierBaselineMultiple = 8.0
 )
 
 // Options configures live keyspace prefix profiling.
@@ -87,20 +90,43 @@ func Run(ctx context.Context, c *client.Client, opts Options) (*model.PrefixRepo
 	started := time.Now()
 	opts = normalizeOptions(opts)
 
-	targets, usedReplica, err := c.ScanTargetsWithTopology(ctx, opts.Topology, opts.PreferReplica)
+	topo := opts.Topology
+	if topo == nil {
+		var err error
+		topo, err = c.DiscoverTopology(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	targets, usedReplica, err := c.ScanTargetsWithTopology(ctx, topo, opts.PreferReplica)
 	if err != nil {
 		return nil, err
 	}
+	usedMemByAddr := shardUsedMemoryByAddr(topo)
 
 	quotas := allocateShardQuotas(targets, opts.SampleSize, opts.Full)
 	progressTarget := computeProgressTarget(targets, opts)
 
-	results, err := scanAllShards(ctx, c, targets, quotas, opts, progressTarget)
+	results, err := scanAllShards(ctx, c, targets, quotas, usedMemByAddr, opts, progressTarget)
 	if err != nil {
 		return nil, err
 	}
 
 	return mergeShardResults(results, c, opts, usedReplica, time.Since(started)), nil
+}
+
+func shardUsedMemoryByAddr(topo *client.Topology) map[string]int64 {
+	if topo == nil || len(topo.Nodes) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(topo.Nodes))
+	for _, n := range topo.Nodes {
+		if n.Addr != "" && n.Info.UsedMemory > 0 {
+			out[n.Addr] = n.Info.UsedMemory
+		}
+	}
+	return out
 }
 
 func computeProgressTarget(targets []client.ScanTarget, opts Options) int64 {
@@ -135,7 +161,9 @@ type shardPrefixAccum struct {
 	types            map[string]int
 	keys             int64
 	bytes            int64
+	minKeyBytes      int64
 	maxKeyBytes      int64
+	topKeyBytes      [4]int64
 	noTTLKeys        int64
 	expiringSoonKeys int64
 	ttlCount         int64
@@ -152,8 +180,11 @@ type shardInspectState struct {
 
 type shardResult struct {
 	target          client.ScanTarget
+	usedMemory      int64
 	sampledKeys     int64
 	sampledBytes    int64
+	largeKeyCount   int64
+	largeKeyBytes   int64
 	completedCursor bool
 	cappedFullScan  bool
 	usedMemFallback bool
@@ -179,6 +210,7 @@ func scanAllShards(
 	c *client.Client,
 	targets []client.ScanTarget,
 	quotas []int64,
+	usedMemByAddr map[string]int64,
 	opts Options,
 	progressTarget int64,
 ) ([]*shardResult, error) {
@@ -220,7 +252,11 @@ func scanAllShards(
 			}
 			defer func() { <-sem }()
 
-			res, err := scanShard(scanCtx, c, tgt, quota, opts, &globalSampled, reportProgress)
+			usedMem := usedMemByAddr[tgt.Addr]
+			if usedMem == 0 && tgt.PrimaryAddr != "" {
+				usedMem = usedMemByAddr[tgt.PrimaryAddr]
+			}
+			res, err := scanShard(scanCtx, c, tgt, quota, usedMem, opts, &globalSampled, reportProgress)
 			if err != nil {
 				errMu.Lock()
 				if firstErr == nil {
@@ -246,12 +282,14 @@ func scanShard(
 	c *client.Client,
 	target client.ScanTarget,
 	quota int64,
+	usedMemory int64,
 	opts Options,
 	globalSampled *atomic.Int64,
 	reportProgress func(int64),
 ) (*shardResult, error) {
 	res := &shardResult{
 		target:     target,
+		usedMemory: usedMemory,
 		typeCounts: make(map[string]int),
 		topKeys:    model.NewBigKeyHeap(opts.TopKeysN, defaultTopKeys, maxTopKeys),
 		prefixes:   make(map[string]*shardPrefixAccum),
@@ -772,6 +810,10 @@ func estimateFallbackBytes(key, keyType string, length int64) int64 {
 func (sr *shardResult) recordSample(ks keySample) {
 	sr.sampledKeys++
 	sr.sampledBytes += ks.memBytes
+	if ks.memBytes >= outlierMinBytes {
+		sr.largeKeyCount++
+		sr.largeKeyBytes += ks.memBytes
+	}
 	sr.typeCounts[ks.keyType]++
 
 	hasTTL := ks.pttlMs >= 0
@@ -802,9 +844,13 @@ func (sr *shardResult) recordSample(ks keySample) {
 	pa.keys++
 	pa.bytes += ks.memBytes
 	pa.types[ks.keyType]++
+	if ks.memBytes > 0 && (pa.minKeyBytes == 0 || ks.memBytes < pa.minKeyBytes) {
+		pa.minKeyBytes = ks.memBytes
+	}
 	if ks.memBytes > pa.maxKeyBytes {
 		pa.maxKeyBytes = ks.memBytes
 	}
+	insertTopKeyBytes(&pa.topKeyBytes, ks.memBytes)
 	if hasTTL {
 		if ks.pttlMs <= expiringSoonWindowMs {
 			pa.expiringSoonKeys++
@@ -827,6 +873,7 @@ type mergedPrefix struct {
 	estKeysFloat      float64
 	sampledBytes      int64
 	estBytesFloat     float64
+	minKeyBytes       int64
 	maxKeyBytes       int64
 	noTTLKeys         int64
 	expiringSoonKeys  int64
@@ -845,13 +892,117 @@ type mergeState struct {
 	totalBytes        int64
 	estKeysTotalFloat float64
 	estTotalFloat     float64
-	maxShardScale     float64
+	outlierSkew       bool
 	allCompleted      bool
 	cappedFull        bool
 	usedFallback      bool
 	shardWarnings     []string
 	typeCounts        map[string]int
 	merged            map[string]*mergedPrefix
+}
+
+func insertTopKeyBytes(top *[4]int64, sz int64) {
+	if sz <= top[len(top)-1] {
+		return
+	}
+	pos := len(top) - 1
+	for pos > 0 && sz > top[pos-1] {
+		top[pos] = top[pos-1]
+		pos--
+	}
+	top[pos] = sz
+}
+
+func detectPrefixOutliers(pa *shardPrefixAccum) (count int, outlierBytes int64) {
+	maxK := min(len(pa.topKeyBytes), int(pa.keys)-1)
+	var prefixSums [4]int64
+	var acc int64
+	for i := range maxK {
+		acc += pa.topKeyBytes[i]
+		prefixSums[i] = acc
+	}
+	for k := maxK; k >= 1; k-- {
+		smallest := pa.topKeyBytes[k-1]
+		if smallest < outlierMinBytes {
+			continue
+		}
+		remKeys := pa.keys - int64(k)
+		remBytes := pa.bytes - prefixSums[k-1]
+		if remKeys <= 0 || remBytes < 0 {
+			continue
+		}
+		baselineMean := float64(remBytes) / float64(remKeys)
+		thresh := max(float64(outlierMinBytes), outlierBaselineMultiple*baselineMean)
+		if float64(smallest) > thresh {
+			return k, prefixSums[k-1]
+		}
+	}
+	return 0, 0
+}
+
+func extrapolatePrefixBytes(pa *shardPrefixAccum, scale float64, shardUsedMemory int64) (float64, bool) {
+	if scale <= sampledScaleMin {
+		return float64(pa.bytes) * scale, false
+	}
+	if pa.keys >= 2 {
+		if count, outlierBytes := detectPrefixOutliers(pa); count > 0 {
+			nonOutlierKeys := pa.keys - int64(count)
+			nonOutlierBytes := pa.bytes - outlierBytes
+			estKeys := float64(pa.keys) * scale
+			nonOutlierScale := max(1.0, (estKeys-float64(count))/float64(nonOutlierKeys))
+			return float64(outlierBytes) + math.Round(float64(nonOutlierBytes)*nonOutlierScale), true
+		}
+	}
+	rawEst := float64(pa.bytes) * scale
+	if pa.keys == 1 && scale > 2.0 && pa.bytes >= singleSampleMegaKeyMin && shardUsedMemory > 0 && rawEst > float64(shardUsedMemory) {
+		maxCopies := max(int64(1), shardUsedMemory/pa.bytes)
+		return min(rawEst, float64(maxCopies*pa.bytes)), true
+	}
+	return rawEst, false
+}
+
+func extrapolateShardPrefixes(sr *shardResult, scale float64) (map[string]float64, float64, bool) {
+	estByPattern := make(map[string]float64, len(sr.prefixes))
+	var shardEstTotal float64
+	var outlierSkew bool
+	for pattern, pa := range sr.prefixes {
+		est, damped := extrapolatePrefixBytes(pa, scale, sr.usedMemory)
+		estByPattern[pattern] = est
+		shardEstTotal += est
+		if damped {
+			outlierSkew = true
+		}
+	}
+	if scale > sampledScaleMin && sr.usedMemory > 0 {
+		capBytes := float64(max(sr.usedMemory, sr.sampledBytes))
+		if shardEstTotal > capBytes && shardEstTotal > 0 {
+			ratio := capBytes / shardEstTotal
+			for pat, est := range estByPattern {
+				estByPattern[pat] = est * ratio
+			}
+			shardEstTotal = capBytes
+			outlierSkew = true
+		}
+	}
+	if scale > sampledScaleMin && !outlierSkew && shardEstTotal > 0 {
+		outlierSkew = detectShardOutlierSkew(sr, scale, shardEstTotal)
+	}
+	return estByPattern, shardEstTotal, outlierSkew
+}
+
+func detectShardOutlierSkew(sr *shardResult, scale, shardEstTotal float64) bool {
+	threshold := shardEstTotal / 4.0
+	for _, pa := range sr.prefixes {
+		if pa.maxKeyBytes >= outlierMinBytes && float64(pa.maxKeyBytes)*scale >= threshold {
+			return true
+		}
+	}
+	if sr.largeKeyCount > 0 && sr.largeKeyCount*4 < sr.sampledKeys {
+		if float64(sr.largeKeyBytes)*scale >= threshold || sr.largeKeyBytes*4 >= sr.sampledBytes {
+			return true
+		}
+	}
+	return false
 }
 
 func (ms *mergeState) foldShard(sr *shardResult, opts Options) {
@@ -889,15 +1040,16 @@ func (ms *mergeState) foldShard(sr *shardResult, opts Options) {
 	}
 
 	scale := shardScaleFactor(sr, opts)
-	if scale > ms.maxShardScale {
-		ms.maxShardScale = scale
-	}
 	ms.estKeysTotalFloat += float64(sr.sampledKeys) * scale
-	ms.estTotalFloat += float64(sr.sampledBytes) * scale
-	ms.foldShardPrefixes(sr.prefixes, scale)
+	estByPattern, shardEstTotal, shardOutlier := extrapolateShardPrefixes(sr, scale)
+	ms.estTotalFloat += shardEstTotal
+	if shardOutlier {
+		ms.outlierSkew = true
+	}
+	ms.foldShardPrefixes(sr.prefixes, estByPattern, scale)
 }
 
-func (ms *mergeState) foldShardPrefixes(prefixes map[string]*shardPrefixAccum, scale float64) {
+func (ms *mergeState) foldShardPrefixes(prefixes map[string]*shardPrefixAccum, estByPattern map[string]float64, scale float64) {
 	for pattern, pa := range prefixes {
 		mp, ok := ms.merged[pattern]
 		if !ok {
@@ -915,7 +1067,10 @@ func (ms *mergeState) foldShardPrefixes(prefixes map[string]*shardPrefixAccum, s
 		mp.sampledKeys += pa.keys
 		mp.estKeysFloat += float64(pa.keys) * scale
 		mp.sampledBytes += pa.bytes
-		mp.estBytesFloat += float64(pa.bytes) * scale
+		mp.estBytesFloat += estByPattern[pattern]
+		if pa.minKeyBytes > 0 && (mp.minKeyBytes == 0 || pa.minKeyBytes < mp.minKeyBytes) {
+			mp.minKeyBytes = pa.minKeyBytes
+		}
 		if pa.maxKeyBytes > mp.maxKeyBytes {
 			mp.maxKeyBytes = pa.maxKeyBytes
 		}
@@ -935,11 +1090,10 @@ func mergeShardResults(
 	elapsed time.Duration,
 ) *model.PrefixReport {
 	ms := mergeState{
-		scannedNodes:  make([]string, 0, len(results)),
-		maxShardScale: 1.0,
-		allCompleted:  true,
-		typeCounts:    make(map[string]int),
-		merged:        make(map[string]*mergedPrefix),
+		scannedNodes: make([]string, 0, len(results)),
+		allCompleted: true,
+		typeCounts:   make(map[string]int),
+		merged:       make(map[string]*mergedPrefix),
 	}
 	for _, sr := range results {
 		if sr != nil {
@@ -965,7 +1119,7 @@ func mergeShardResults(
 		noTTLKeys = ms.totalDBKeys
 	}
 
-	warnings := buildScanWarnings(&ms, opts, exact, estTotalBytes)
+	warnings := buildScanWarnings(&ms, opts, exact)
 
 	report := &model.PrefixReport{
 		Source:         "live",
@@ -1009,7 +1163,7 @@ func computeKeyShareMarginPct(exact bool, pattern string, sampled, totalDB int64
 	return model.Round2(moe)
 }
 
-func buildScanWarnings(ms *mergeState, opts Options, exact bool, estTotalBytes int64) []string {
+func buildScanWarnings(ms *mergeState, opts Options, exact bool) []string {
 	var warnings []string
 	if ms.totalDBKeys == 0 && ms.otherDBWarn != "" {
 		warnings = append(warnings, ms.otherDBWarn)
@@ -1023,23 +1177,10 @@ func buildScanWarnings(ms *mergeState, opts Options, exact bool, estTotalBytes i
 	if opts.Pattern != "" && !ms.allCompleted {
 		warnings = append(warnings, "pattern scan stopped at sample limit before completing keyspace traversal; counts and bytes reflect matched sample only")
 	}
-	if !exact && opts.Pattern == "" && hasOutlierSkew(ms.merged, ms.maxShardScale, estTotalBytes) {
+	if !exact && opts.Pattern == "" && ms.outlierSkew {
 		warnings = append(warnings, "large outlier key sampled; key_share_margin_pct bounds key-count share while extrapolated byte totals carry higher variance")
 	}
 	return append(warnings, ms.shardWarnings...)
-}
-
-func hasOutlierSkew(merged map[string]*mergedPrefix, maxShardScale float64, estTotalBytes int64) bool {
-	if estTotalBytes <= 0 || maxShardScale <= 0 {
-		return false
-	}
-	threshold := float64(estTotalBytes) / 4.0
-	for _, mp := range merged {
-		if mp.maxKeyBytes >= outlierMinBytes && float64(mp.maxKeyBytes)*maxShardScale >= threshold {
-			return true
-		}
-	}
-	return false
 }
 
 func mergeTTLBuckets(results []*shardResult, opts Options, exact bool) model.TTLBuckets {
@@ -1102,6 +1243,7 @@ func buildPrefixStats(merged map[string]*mergedPrefix, estTotalBytes int64, opts
 			SampledBytes:     mp.sampledBytes,
 			EstBytes:         estBytes,
 			MemorySharePct:   model.Pct(estBytes, estTotalBytes),
+			MinKeyBytes:      mp.minKeyBytes,
 			MaxKeyBytes:      mp.maxKeyBytes,
 			NoTTLKeys:        noTTL,
 			NoTTLPct:         model.Pct(noTTL, estKeys),

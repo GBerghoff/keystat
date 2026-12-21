@@ -47,12 +47,19 @@ func (c *Client) slowlogWithTopology(ctx context.Context, topo *Topology, limit 
 		return nil, err
 	}
 
-	var entries []SlowlogEntry
+	var (
+		entries               []SlowlogEntry
+		succeeded             int
+		firstErr              error
+		firstNonRestrictedErr error
+	)
 	for _, addr := range addrs {
 		val, err := c.DoOnAddr(ctx, addr, false, "SLOWLOG", "GET", strconv.Itoa(limit))
 		if err != nil {
-			return nil, err
+			firstErr, firstNonRestrictedErr = trackCollectorErr(firstErr, firstNonRestrictedErr, err)
+			continue
 		}
+		succeeded++
 		rows, ok := val.AsSlice()
 		if !ok {
 			continue
@@ -62,6 +69,9 @@ func (c *Client) slowlogWithTopology(ctx context.Context, topo *Topology, limit 
 				entries = append(entries, e)
 			}
 		}
+	}
+	if err := finalizeCollectorErr(succeeded, firstErr, firstNonRestrictedErr); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(entries, func(a, b SlowlogEntry) int {
 		if c := b.Timestamp.Compare(a.Timestamp); c != 0 {
@@ -112,12 +122,19 @@ func (c *Client) latencyEventsWithTopology(ctx context.Context, topo *Topology) 
 		return nil, err
 	}
 
-	var events []LatencyEvent
+	var (
+		events                []LatencyEvent
+		succeeded             int
+		firstErr              error
+		firstNonRestrictedErr error
+	)
 	for _, addr := range addrs {
 		val, err := c.DoOnAddr(ctx, addr, false, "LATENCY", "LATEST")
 		if err != nil {
-			return nil, err
+			firstErr, firstNonRestrictedErr = trackCollectorErr(firstErr, firstNonRestrictedErr, err)
+			continue
 		}
+		succeeded++
 		rows, ok := val.AsSlice()
 		if !ok {
 			continue
@@ -139,6 +156,9 @@ func (c *Client) latencyEventsWithTopology(ctx context.Context, topo *Topology) 
 			})
 		}
 	}
+	if err := finalizeCollectorErr(succeeded, firstErr, firstNonRestrictedErr); err != nil {
+		return nil, err
+	}
 	slices.SortFunc(events, func(a, b LatencyEvent) int {
 		return cmp.Or(
 			cmp.Compare(b.MaxMs, a.MaxMs),
@@ -159,12 +179,19 @@ func (c *Client) clientsWithTopology(ctx context.Context, topo *Topology, limit 
 		return nil, err
 	}
 
-	var conns []ClientConn
+	var (
+		conns                 []ClientConn
+		succeeded             int
+		firstErr              error
+		firstNonRestrictedErr error
+	)
 	for _, addr := range addrs {
 		val, err := c.DoOnAddr(ctx, addr, false, "CLIENT", "LIST")
 		if err != nil {
-			return nil, err
+			firstErr, firstNonRestrictedErr = trackCollectorErr(firstErr, firstNonRestrictedErr, err)
+			continue
 		}
+		succeeded++
 		for line := range strings.SplitSeq(val.AsString(), "\n") {
 			line = strings.TrimSpace(line)
 			if line == "" {
@@ -172,6 +199,9 @@ func (c *Client) clientsWithTopology(ctx context.Context, topo *Topology, limit 
 			}
 			conns = append(conns, parseClientListLine(addr, line))
 		}
+	}
+	if err := finalizeCollectorErr(succeeded, firstErr, firstNonRestrictedErr); err != nil {
+		return nil, err
 	}
 	slices.SortFunc(conns, func(a, b ClientConn) int {
 		return cmp.Or(
@@ -325,6 +355,26 @@ func (c *Client) modulesWithTopology(ctx context.Context, topo *Topology) ([]Mod
 	return mods, strings.Join(warnings, "; "), nil
 }
 
+func trackCollectorErr(firstErr, firstNonRestrictedErr, err error) (error, error) {
+	if firstErr == nil {
+		firstErr = err
+	}
+	if firstNonRestrictedErr == nil && !isCommandRestricted(err) {
+		firstNonRestrictedErr = err
+	}
+	return firstErr, firstNonRestrictedErr
+}
+
+func finalizeCollectorErr(succeeded int, firstErr, firstNonRestrictedErr error) error {
+	if succeeded > 0 {
+		return nil
+	}
+	if firstNonRestrictedErr != nil {
+		return firstNonRestrictedErr
+	}
+	return firstErr
+}
+
 func isCommandRestricted(err error) bool {
 	if err == nil {
 		return false
@@ -338,5 +388,9 @@ func isCommandRestricted(err error) bool {
 		strings.Contains(lower, "disabled") ||
 		strings.Contains(lower, "noperm") ||
 		strings.Contains(lower, "not allowed") ||
-		strings.Contains(lower, "not supported")
+		strings.Contains(lower, "not supported") ||
+		strings.Contains(lower, "unsupported") ||
+		strings.Contains(lower, "does not support") ||
+		strings.Contains(lower, "forbidden") ||
+		strings.Contains(lower, "admin")
 }
