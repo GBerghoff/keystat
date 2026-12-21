@@ -7,7 +7,9 @@
 
 <p align="center">
   <a href="https://github.com/GBerghoff/keystat/actions/workflows/ci.yml"><img src="https://github.com/GBerghoff/keystat/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/GBerghoff/keystat/releases/latest"><img src="https://img.shields.io/github/v/release/GBerghoff/keystat" alt="Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/GBerghoff/keystat/releases"><img src="https://img.shields.io/badge/platform-linux%20%7C%20macos%20%7C%20windows-lightgrey" alt="Platform"></a>
 </p>
 
 Terminal UI and diagnostic CLI for Valkey (7/8/9) and Redis (6/7/8) across standalone, Sentinel, and Cluster deployments, plus offline RDB snapshot analysis. Inspects keyspace memory prefixes, largest keys, TTL cliffs, hot keys, live hit-rate deltas, streams, slowlog, and config drift without stalling single-threaded servers.
