@@ -21,7 +21,7 @@ Terminal UI and diagnostic CLI for Valkey (7/8/9) and Redis (6/7/8) across stand
 curl -fsSL https://raw.githubusercontent.com/GBerghoff/keystat/main/install.sh | sh
 
 # Homebrew (macOS / Linux)
-brew install --cask GBerghoff/tap/keystat
+brew install GBerghoff/tap/keystat
 
 # Go
 go install github.com/GBerghoff/keystat/cmd/keystat@latest
